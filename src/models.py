@@ -1,0 +1,253 @@
+"""Pydantic v2 domain models for power grid topology, telemetry, risk snapshots, and incidents."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class AssetType(str, Enum):
+    SUBSTATION = "substation"
+    FEEDER = "feeder"
+    TRANSFORMER = "transformer"
+
+
+class ZoneType(str, Enum):
+    RESIDENTIAL = "residential"
+    COMMERCIAL = "commercial"
+    INDUSTRIAL = "industrial"
+
+
+class RiskTier(str, Enum):
+    LOW = "LOW"
+    MODERATE = "MODERATE"
+    HIGH = "HIGH"
+    CRITICAL = "CRITICAL"
+
+
+class IncidentStatus(str, Enum):
+    OPEN = "OPEN"
+    ACKNOWLEDGED = "ACKNOWLEDGED"
+    RESOLVED = "RESOLVED"
+
+
+class IncidentSeverity(str, Enum):
+    WARNING = "WARNING"
+    HIGH = "HIGH"
+    CRITICAL = "CRITICAL"
+
+
+class BreakerState(str, Enum):
+    CLOSED = "CLOSED"
+    OPEN = "OPEN"
+    TRIPPED = "TRIPPED"
+
+
+class GeoPoint(BaseModel):
+    """GeoJSON Point compatible with MongoDB 2dsphere indexes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: str = Field(default="Point", pattern="^Point$")
+    coordinates: tuple[float, float] = Field(
+        description="(longitude, latitude) in WGS84 degrees."
+    )
+
+    @field_validator("coordinates")
+    @classmethod
+    def validate_lon_lat(cls, value: tuple[float, float]) -> tuple[float, float]:
+        lon, lat = value
+        if not (-180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0):
+            raise ValueError("Coordinates must be valid (longitude, latitude) within WGS84 bounds.")
+        return value
+
+
+class GridAsset(BaseModel):
+    """Represents a substation, 11kV/33kV feeder, or distribution transformer in grid_topology."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    asset_id: str = Field(min_length=2, max_length=64)
+    name: str = Field(min_length=2, max_length=128)
+    asset_type: AssetType
+    feeder_id: str = Field(min_length=2, max_length=64)
+    substation_id: str = Field(min_length=2, max_length=64)
+    zone_type: ZoneType
+    voltage_kv: float = Field(gt=0.0, le=765.0)
+    rated_kva: float = Field(gt=0.0, le=500_000.0)
+    max_current_a: float = Field(gt=0.0, le=50_000.0)
+    max_oil_temp_c: float = Field(default=95.0, ge=50.0, le=160.0)
+    upstream_feeder_id: str | None = Field(default=None, max_length=64)
+    criticality_weight: float = Field(
+        default=1.0,
+        ge=0.5,
+        le=2.0,
+        description="Topological criticality multiplier (1.0 = standard, >1.0 = critical hub).",
+    )
+    location: GeoPoint
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    def to_mongo_doc(self) -> dict[str, Any]:
+        doc = self.model_dump(mode="python")
+        doc["asset_type"] = self.asset_type.value
+        doc["zone_type"] = self.zone_type.value
+        return doc
+
+
+class TelemetryMetadata(BaseModel):
+    """Time Series metaField ('metadata') subdocument for grid_telemetry."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    asset_id: str = Field(min_length=2, max_length=64)
+    feeder_id: str = Field(min_length=2, max_length=64)
+    substation_id: str = Field(min_length=2, max_length=64)
+    zone_type: ZoneType
+
+
+class TelemetryReading(BaseModel):
+    """Single SCADA/AMI/PMU telemetry observation stored in grid_telemetry Time Series."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp: datetime
+    metadata: TelemetryMetadata
+    load_kva: float = Field(ge=0.0)
+    load_mw: float = Field(ge=0.0)
+    current_a: float = Field(ge=0.0)
+    utilization_pct: float = Field(ge=0.0, le=250.0)
+    voltage_kv: float = Field(ge=0.0)
+    voltage_pu: float = Field(ge=0.0, le=1.5)
+    frequency_hz: float = Field(ge=45.0, le=65.0)
+    oil_temp_c: float = Field(ge=-40.0, le=220.0)
+    power_factor: float = Field(default=0.95, ge=0.0, le=1.0)
+    breaker_status: BreakerState = Field(default=BreakerState.CLOSED)
+    fault_scenario: str | None = Field(default=None)
+
+    @field_validator("timestamp")
+    @classmethod
+    def ensure_utc_timestamp(cls, value: datetime) -> datetime:
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+    def to_mongo_doc(self) -> dict[str, Any]:
+        doc = self.model_dump(mode="python")
+        doc["metadata"]["zone_type"] = self.metadata.zone_type.value
+        doc["breaker_status"] = self.breaker_status.value
+        return doc
+
+
+class RiskFactors(BaseModel):
+    """Component sub-scores contributing to the composite risk score (each 0-100)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    thermal_score: float = Field(ge=0.0, le=100.0)
+    voltage_score: float = Field(ge=0.0, le=100.0)
+    frequency_score: float = Field(ge=0.0, le=100.0)
+    temperature_score: float = Field(ge=0.0, le=100.0)
+    breaker_trip_score: float = Field(ge=0.0, le=100.0)
+
+
+class RiskSnapshot(BaseModel):
+    """Aggregated risk assessment for an asset over a discrete time window."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    asset_id: str
+    asset_name: str
+    asset_type: str
+    feeder_id: str
+    substation_id: str
+    zone_type: str
+    window_start: datetime
+    window_end: datetime
+    sample_count: int = Field(ge=1)
+    avg_utilization_pct: float = Field(ge=0.0)
+    max_utilization_pct: float = Field(ge=0.0)
+    max_current_a: float = Field(ge=0.0)
+    min_voltage_pu: float = Field(ge=0.0)
+    max_voltage_pu: float = Field(ge=0.0)
+    max_voltage_dev_pu: float = Field(ge=0.0)
+    max_freq_dev_hz: float = Field(ge=0.0)
+    max_oil_temp_c: float
+    breaker_trips: int = Field(ge=0)
+    criticality_weight: float = Field(ge=0.5, le=2.0)
+    factors: RiskFactors
+    risk_score: float = Field(ge=0.0, le=100.0)
+    risk_tier: RiskTier
+    dominant_driver: str
+    computed_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    def to_mongo_doc(self) -> dict[str, Any]:
+        doc = self.model_dump(mode="python")
+        doc["risk_tier"] = self.risk_tier.value
+        return doc
+
+
+class Incident(BaseModel):
+    """Operational grid incident stored in grid_incidents and derived idempotently from risk_snapshots."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    incident_id: str = Field(min_length=3, max_length=128)
+    asset_id: str
+    asset_name: str
+    feeder_id: str
+    substation_id: str
+    zone_type: str
+    incident_type: str
+    severity: IncidentSeverity
+    status: IncidentStatus
+    risk_score: float = Field(ge=0.0, le=100.0)
+    risk_tier: RiskTier
+    dominant_driver: str
+    summary: str
+    window_start: datetime
+    window_end: datetime
+    opened_at: datetime
+    updated_at: datetime
+    resolved_at: datetime | None = None
+    acknowledged_by: str | None = None
+
+    def to_mongo_doc(self) -> dict[str, Any]:
+        doc = self.model_dump(mode="python")
+        doc["severity"] = self.severity.value
+        doc["status"] = self.status.value
+        doc["risk_tier"] = self.risk_tier.value
+        return doc
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Print JSON Schemas for Grid Risk Engine Pydantic domain models."
+    )
+    parser.add_argument(
+        "--model",
+        choices=["GridAsset", "TelemetryReading", "RiskSnapshot", "Incident"],
+        default="GridAsset",
+        help="Model whose JSON Schema should be printed.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    registry: dict[str, type[BaseModel]] = {
+        "GridAsset": GridAsset,
+        "TelemetryReading": TelemetryReading,
+        "RiskSnapshot": RiskSnapshot,
+        "Incident": Incident,
+    }
+    print(json.dumps(registry[args.model].model_json_schema(), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
