@@ -142,11 +142,13 @@ def evaluate_incidents(
                 )
                 acknowledged_by = prior.get("acknowledged_by") if prior else None
 
+            oil_temp = snap.get("max_oil_temp_c")
+            oil_text = f"{oil_temp:.1f}C" if oil_temp is not None else "n/a"
             summary_text = (
                 f"{tier.value} grid risk ({snap['risk_score']:.1f}/100) on {snap['asset_name']} "
                 f"[{snap['zone_type']} | {snap['feeder_id']}]: driver={incident_type}, "
                 f"max_util={snap['max_utilization_pct']:.1f}%, "
-                f"max_oil_temp={snap['max_oil_temp_c']:.1f}C, "
+                f"max_oil_temp={oil_text}, "
                 f"v_dev={snap['max_voltage_dev_pu']:.4f}pu, "
                 f"trips={snap['breaker_trips']}"
             )

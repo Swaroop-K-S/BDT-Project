@@ -143,6 +143,49 @@ class TelemetryReading(BaseModel):
         return doc
 
 
+class EventFlag(str, Enum):
+    """Discrete power-quality / protection event attached to a telemetry sample."""
+
+    NONE = "NONE"
+    VOLTAGE_SAG = "VOLTAGE_SAG"
+    HARMONIC_SPIKE = "HARMONIC_SPIKE"
+    BREAKER_TRIP = "BREAKER_TRIP"
+
+
+class GridTelemetryRecord(BaseModel):
+    """High-volume grid_telemetry Time Series document produced by src.ingest.simulator.
+
+    Fields that are physically undefined are None: feeders have no oil or tap changer,
+    and de-energized assets have no power factor or frequency.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp: datetime
+    metadata: TelemetryMetadata
+    voltage_v: float = Field(ge=0.0, le=50_000.0)
+    current_a: float = Field(ge=0.0)
+    active_power_kw: float = Field(ge=0.0)
+    reactive_power_kvar: float
+    power_factor: float | None = Field(default=None, ge=0.0, le=1.0)
+    oil_temp_c: float | None = Field(default=None, ge=-40.0, le=200.0)
+    ambient_temp_c: float = Field(ge=-30.0, le=60.0)
+    tap_position: int | None = Field(default=None, ge=1, le=33)
+    event_flag: EventFlag
+    thd_pct: float = Field(ge=0.0, le=100.0)
+    utilization_pct: float = Field(ge=0.0, le=500.0)
+    voltage_pu: float = Field(ge=0.0, le=1.5)
+    frequency_hz: float | None = Field(default=None, ge=45.0, le=65.0)
+    breaker_status: BreakerState
+
+    @field_validator("timestamp")
+    @classmethod
+    def require_aware_timestamp(cls, value: datetime) -> datetime:
+        if value.tzinfo is None:
+            raise ValueError("timestamp must be timezone-aware (UTC).")
+        return value.astimezone(timezone.utc)
+
+
 class RiskFactors(BaseModel):
     """Component sub-scores contributing to the composite risk score (each 0-100)."""
 
@@ -176,7 +219,9 @@ class RiskSnapshot(BaseModel):
     max_voltage_pu: float = Field(ge=0.0)
     max_voltage_dev_pu: float = Field(ge=0.0)
     max_freq_dev_hz: float = Field(ge=0.0)
-    max_oil_temp_c: float
+    max_oil_temp_c: float | None = Field(
+        description="Peak top-oil temperature; None for assets without oil (e.g. feeders)."
+    )
     breaker_trips: int = Field(ge=0)
     criticality_weight: float = Field(ge=0.5, le=2.0)
     factors: RiskFactors

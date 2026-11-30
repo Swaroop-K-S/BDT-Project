@@ -152,6 +152,7 @@ class GridSettings(BaseSettings):
         """Return safe kwargs for pymongo.MongoClient without hardcoding URIs or secrets."""
         kwargs: dict[str, Any] = {
             "serverSelectionTimeoutMS": self.mongodb_timeout_ms,
+            "connectTimeoutMS": self.mongodb_timeout_ms,
             "tz_aware": True,
         }
         if self.mongodb_uri is not None and self.mongodb_uri.get_secret_value().strip():

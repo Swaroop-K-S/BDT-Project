@@ -92,6 +92,14 @@ def build_collection_specs(settings: GridSettings | None = None) -> dict[str, An
                 "options": {},
                 "indexes": [
                     {
+                        "name": "uq_risk_asset_window_end",
+                        "keys": [
+                            ("asset_id", ASCENDING),
+                            ("window_end", ASCENDING),
+                        ],
+                        "unique": True,
+                    },
+                    {
                         "name": "uq_risk_asset_window",
                         "keys": [
                             ("asset_id", ASCENDING),
@@ -99,6 +107,15 @@ def build_collection_specs(settings: GridSettings | None = None) -> dict[str, An
                             ("window_end", ASCENDING),
                         ],
                         "unique": True,
+                    },
+                    {
+                        "name": "idx_risk_level_window_score",
+                        "keys": [
+                            ("risk_level", ASCENDING),
+                            ("window_end", DESCENDING),
+                            ("risk_score", DESCENDING),
+                        ],
+                        "unique": False,
                     },
                     {
                         "name": "idx_risk_window_score",
@@ -134,6 +151,15 @@ def build_collection_specs(settings: GridSettings | None = None) -> dict[str, An
                         "name": "uq_incidents_incident_id",
                         "keys": [("incident_id", ASCENDING)],
                         "unique": True,
+                    },
+                    {
+                        "name": "idx_incidents_level_window_score",
+                        "keys": [
+                            ("risk_level", ASCENDING),
+                            ("window_end", DESCENDING),
+                            ("risk_score", DESCENDING),
+                        ],
+                        "unique": False,
                     },
                     {
                         "name": "idx_incidents_status_severity",

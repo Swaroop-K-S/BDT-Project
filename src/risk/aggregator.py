@@ -593,8 +593,9 @@ def _compute_snapshots_python(
         utils = [float(d["utilization_pct"]) for d in docs]
         currents = [float(d["current_a"]) for d in docs]
         volts = [float(d["voltage_pu"]) for d in docs]
-        freqs = [float(d["frequency_hz"]) for d in docs]
-        temps = [float(d["oil_temp_c"]) for d in docs]
+        # Feeders carry no oil temperature and de-energized samples carry no frequency (None).
+        freqs = [float(d["frequency_hz"]) for d in docs if d.get("frequency_hz") is not None]
+        temps = [float(d["oil_temp_c"]) for d in docs if d.get("oil_temp_c") is not None]
         trips = sum(1 for d in docs if d.get("breaker_status") == "TRIPPED")
 
         avg_util = round(sum(utils) / len(utils), 2)
@@ -603,8 +604,10 @@ def _compute_snapshots_python(
         min_v = round(min(volts), 4)
         max_v = round(max(volts), 4)
         max_v_dev = round(max(abs(v - 1.0) for v in volts), 4)
-        max_f_dev = round(max(abs(f - settings.nominal_frequency_hz) for f in freqs), 4)
-        max_temp = round(max(temps), 2)
+        max_f_dev = (
+            round(max(abs(f - settings.nominal_frequency_hz) for f in freqs), 4) if freqs else 0.0
+        )
+        max_temp: float | None = round(max(temps), 2) if temps else None
         thermal_limit = float(topo.get("max_oil_temp_c", 95.0))
         crit_weight = float(topo.get("criticality_weight", 1.0))
 
@@ -613,7 +616,8 @@ def _compute_snapshots_python(
             max_utilization_pct=max_util,
             max_voltage_dev_pu=max_v_dev,
             max_freq_dev_hz=max_f_dev,
-            max_temperature_c=max_temp,
+            # No oil measurement -> contributes zero temperature stress.
+            max_temperature_c=max_temp if max_temp is not None else float("-inf"),
             breaker_trips=trips,
             thermal_limit_c=thermal_limit,
             criticality_weight=crit_weight,
