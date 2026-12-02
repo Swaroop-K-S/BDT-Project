@@ -13,7 +13,8 @@ from src.config import GridSettings
 from src.db.collections import initialize_collections
 from src.db.connection import get_incidents_collection, get_risk_snapshots_collection
 from src.ingest.simulator import run_simulation_ingest
-from src.risk.pipeline import build_risk_pipeline, run_risk_pipeline
+from src.risk.pipeline_builder import build_risk_pipeline
+from src.risk.risk_runner import run_risk_pipeline
 
 EVENING_END = datetime(2026, 11, 28, 16, 0, tzinfo=timezone.utc)
 
@@ -154,13 +155,32 @@ def test_risk_pipeline_scores_heatwave_idempotently_and_upserts_incidents(
     assert inc_coll.count_documents({}) == incs_before
 
 
-def test_run_risk_assessment_cli_print_pipeline_and_in_memory(
+def test_run_pipeline_assess_only_cli_print_pipeline_and_in_memory(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    from scripts import run_risk_assessment
+    from scripts import run_pipeline
 
-    assert run_risk_assessment.main(["--print-pipeline", "--window-minutes", "60"]) == 0
+    assert run_pipeline.main(["--print-pipeline", "--window-minutes", "60"]) == 0
     out = capsys.readouterr().out
     parsed = json.loads(out)
     assert any("$setWindowFields" in stage for stage in parsed)
     assert parsed[-1]["$merge"]["on"] == ["asset_id", "window_end"]
+
+    assert (
+        run_pipeline.main(
+            [
+                "--mode",
+                "assess-only",
+                "--window-minutes",
+                "30",
+                "--verify-idempotency",
+                "--in-memory",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    out2 = capsys.readouterr().out
+    payload = json.loads(out2[out2.index("{\n") :])
+    assert payload["summary"]["snapshots_written"] == 57
+    assert payload["idempotency"]["passed"] is True

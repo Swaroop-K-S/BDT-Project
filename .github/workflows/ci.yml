@@ -35,6 +35,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Verify zero broken imports across canonical modules
+        run: |
+          python -c "import importlib; [importlib.import_module(m) for m in ['src.config','src.models','src.db.connection','src.db.collections','src.db.indexes','src.ingest.simulator','src.risk.scoring','src.risk.pipeline_builder','src.risk.risk_runner','src.risk.cascading_risk','src.risk.aggregator','src.alerts.incident_manager','src.alerts.verifier','src.alerts.notifiers','src.alerts.action_api','src.alerts.telegram_bot','src.alerts.watcher','src.ui.dashboard','scripts.seed_topology','scripts.setup_sharding','scripts.run_pipeline','scripts.run_realtime','scripts.benchmarks.benchmark_ingest_agg']]"
+
       - name: Run test suite with strict deprecation checks
         env:
           GRID_LOG_FORMAT: text

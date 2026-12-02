@@ -81,6 +81,16 @@ class GridSettings(BaseSettings):
         min_length=1,
         validation_alias=AliasChoices("GRID_INCIDENTS_COLLECTION", "INCIDENTS_COLLECTION"),
     )
+    oncall_collection: str = Field(
+        default="oncall_contacts",
+        min_length=1,
+        validation_alias=AliasChoices("GRID_ONCALL_COLLECTION", "ONCALL_COLLECTION"),
+    )
+    control_state_collection: str = Field(
+        default="grid_control_state",
+        min_length=1,
+        validation_alias=AliasChoices("GRID_CONTROL_STATE_COLLECTION", "CONTROL_STATE_COLLECTION"),
+    )
 
     # Time Series configuration
     telemetry_ttl_seconds: int = Field(
@@ -136,6 +146,142 @@ class GridSettings(BaseSettings):
         description="Local JSON file persisting the MongoDB Change Stream resume token.",
     )
 
+    # Native Phone Push (ntfy) & FastAPI Action Callback API
+    ntfy_enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("NTFY_ENABLED", "GRID_NTFY_ENABLED"),
+        description="Set true to send live HTTP POST push alerts to NTFY_BASE_URL; false uses ConsoleNotifier.",
+    )
+    ntfy_base_url: str = Field(
+        default="https://ntfy.sh",
+        min_length=1,
+        validation_alias=AliasChoices("NTFY_BASE_URL", "GRID_NTFY_BASE_URL"),
+        description="Base URL for ntfy push notification server.",
+    )
+    ntfy_tier1_topic: str = Field(
+        default="grid-risk-field-t1",
+        min_length=1,
+        validation_alias=AliasChoices("NTFY_TIER1_TOPIC", "GRID_NTFY_TIER1_TOPIC"),
+    )
+    ntfy_tier2_topic: str = Field(
+        default="grid-risk-manager-t2",
+        min_length=1,
+        validation_alias=AliasChoices("NTFY_TIER2_TOPIC", "GRID_NTFY_TIER2_TOPIC"),
+    )
+    action_api_base_url: str = Field(
+        default="http://localhost:8000",
+        min_length=1,
+        validation_alias=AliasChoices("ACTION_API_BASE_URL", "GRID_ACTION_API_BASE_URL"),
+    )
+    action_api_token: SecretStr = Field(
+        default=SecretStr("change-me-local-demo-token"),
+        validation_alias=AliasChoices("ACTION_API_TOKEN", "GRID_ACTION_API_TOKEN"),
+        description="Shared secret validated via X-Grid-Token header on FastAPI callback endpoints.",
+    )
+
+    # Optional SMTP Email alerting (skipped cleanly when smtp_host or smtp_user is empty)
+    smtp_host: str = Field(
+        default="",
+        validation_alias=AliasChoices("SMTP_HOST", "GRID_SMTP_HOST"),
+    )
+    smtp_port: int = Field(
+        default=587,
+        ge=1,
+        le=65535,
+        validation_alias=AliasChoices("SMTP_PORT", "GRID_SMTP_PORT"),
+    )
+    smtp_user: str = Field(
+        default="",
+        validation_alias=AliasChoices("SMTP_USER", "GRID_SMTP_USER"),
+    )
+    smtp_password: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("SMTP_PASSWORD", "GRID_SMTP_PASSWORD"),
+    )
+    smtp_from: str = Field(
+        default="grid-alerts@example.local",
+        validation_alias=AliasChoices("SMTP_FROM", "GRID_SMTP_FROM"),
+    )
+    oncall_tier1_email: str = Field(
+        default="field-engineer@example.local",
+        validation_alias=AliasChoices("ONCALL_TIER1_EMAIL", "GRID_ONCALL_TIER1_EMAIL"),
+    )
+    oncall_tier2_email: str = Field(
+        default="control-room-mgr@example.local",
+        validation_alias=AliasChoices("ONCALL_TIER2_EMAIL", "GRID_ONCALL_TIER2_EMAIL"),
+    )
+
+    # Interactive Telegram Bot & On-Call defaults (secret-safe; unset token => dry-run mode)
+    telegram_bot_token: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("TELEGRAM_BOT_TOKEN", "GRID_TELEGRAM_BOT_TOKEN"),
+        description="Optional Telegram Bot API token (unset runs in safe dry-run/mock mode).",
+    )
+    telegram_tier1_chat_id: str = Field(
+        default="100001",
+        validation_alias=AliasChoices("TELEGRAM_TIER1_CHAT_ID", "GRID_TELEGRAM_TIER1_CHAT_ID"),
+        description="Default Tier 1 (Field Engineer) Telegram chat ID for seeded oncall_contacts.",
+    )
+    telegram_tier2_chat_id: str = Field(
+        default="200002",
+        validation_alias=AliasChoices("TELEGRAM_TIER2_CHAT_ID", "GRID_TELEGRAM_TIER2_CHAT_ID"),
+        description="Default Tier 2 (Control Room Manager) Telegram chat ID for seeded oncall_contacts.",
+    )
+    telegram_authorized_user_ids: str = Field(
+        default="100001,200002",
+        validation_alias=AliasChoices(
+            "TELEGRAM_AUTHORIZED_USER_IDS", "GRID_TELEGRAM_AUTHORIZED_USER_IDS"
+        ),
+        description="Comma-separated Telegram user IDs authorized to act on incident inline buttons.",
+    )
+
+    # Closed-loop SLA & auto-verification thresholds
+    sla_ack_seconds: int = Field(
+        default=60,
+        ge=1,
+        validation_alias=AliasChoices("SLA_ACK_SECONDS", "GRID_SLA_ACK_SECONDS"),
+        description="Seconds an OPEN incident may remain unacknowledged before escalating to Tier 2.",
+    )
+    verify_timeout_seconds: int = Field(
+        default=45,
+        ge=1,
+        validation_alias=AliasChoices("VERIFY_TIMEOUT_SECONDS", "GRID_VERIFY_TIMEOUT_SECONDS"),
+        description="Seconds a VERIFYING incident may stay HIGH/CRITICAL before escalating.",
+    )
+    verify_normal_risk_threshold: float = Field(
+        default=45.0,
+        ge=0.0,
+        le=100.0,
+        validation_alias=AliasChoices(
+            "VERIFY_NORMAL_RISK_THRESHOLD", "GRID_VERIFY_NORMAL_RISK_THRESHOLD"
+        ),
+        description="Risk score strictly below which an asset counts as NORMAL during verification.",
+    )
+    verify_consecutive_windows: int = Field(
+        default=2,
+        ge=1,
+        le=20,
+        validation_alias=AliasChoices(
+            "VERIFY_CONSECUTIVE_WINDOWS", "GRID_VERIFY_CONSECUTIVE_WINDOWS"
+        ),
+        description="Consecutive NORMAL windows required before auto-verifying RESOLVED.",
+    )
+
+    def parsed_authorized_user_ids(self) -> list[int]:
+        """Parse comma-separated Telegram user IDs into a sorted unique list of integers."""
+        ids: list[int] = []
+        for token in self.telegram_authorized_user_ids.split(","):
+            raw = token.strip()
+            if not raw:
+                continue
+            try:
+                val = int(raw)
+                if val not in ids:
+                    ids.append(val)
+            except ValueError:
+                continue
+        return ids
+
     @property
     def mongo_db(self) -> str:
         """Alias for mongodb_db."""
@@ -187,6 +333,21 @@ class GridSettings(BaseSettings):
                 "grid_telemetry": self.telemetry_collection,
                 "risk_snapshots": self.risk_collection,
                 "grid_incidents": self.incidents_collection,
+                "oncall_contacts": self.oncall_collection,
+                "grid_control_state": self.control_state_collection,
+            },
+            "telegram_configured": bool(
+                self.telegram_bot_token and self.telegram_bot_token.get_secret_value().strip()
+            ),
+            "ntfy_enabled": self.ntfy_enabled,
+            "ntfy_base_url": self.ntfy_base_url,
+            "smtp_configured": bool(self.smtp_host.strip() and self.smtp_user.strip()),
+            "action_api_base_url": self.action_api_base_url,
+            "closed_loop": {
+                "sla_ack_seconds": self.sla_ack_seconds,
+                "verify_timeout_seconds": self.verify_timeout_seconds,
+                "verify_normal_risk_threshold": self.verify_normal_risk_threshold,
+                "verify_consecutive_windows": self.verify_consecutive_windows,
             },
             "nominal_frequency_hz": self.nominal_frequency_hz,
             "thresholds": {

@@ -174,6 +174,40 @@ def get_index_definitions(settings: GridSettings | None = None) -> dict[str, lis
                 "unique": False,
                 "purpose": "Feeder-level incident correlation",
             },
+            {
+                "name": "idx_incidents_short_id",
+                "keys": [("short_id", ASCENDING)],
+                "unique": False,
+                "purpose": "Telegram compact <64B callback short_id lookups",
+            },
+        ],
+        cfg.oncall_collection: [
+            {
+                "name": "uq_oncall_contact_id",
+                "keys": [("contact_id", ASCENDING)],
+                "unique": True,
+                "purpose": "Idempotent on-call contact upserts",
+            },
+            {
+                "name": "idx_oncall_substation_tier",
+                "keys": [("substation_id", ASCENDING), ("tier", ASCENDING)],
+                "unique": False,
+                "purpose": "Primary substation + escalation tier alert routing",
+            },
+            {
+                "name": "idx_oncall_zone_tier",
+                "keys": [("zone_type", ASCENDING), ("tier", ASCENDING)],
+                "unique": False,
+                "purpose": "Fallback zone + escalation tier alert routing",
+            },
+        ],
+        cfg.control_state_collection: [
+            {
+                "name": "uq_control_state_id",
+                "keys": [("state_id", ASCENDING)],
+                "unique": True,
+                "purpose": "Single live_sim control state document",
+            },
         ],
     }
 

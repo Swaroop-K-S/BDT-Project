@@ -124,6 +124,26 @@ def get_incidents_collection(
     return target_db[cfg.incidents_collection]
 
 
+def get_oncall_contacts_collection(
+    db: Database[dict[str, Any]] | None = None,
+    settings: GridSettings | None = None,
+) -> Collection[dict[str, Any]]:
+    """Return the oncall_contacts collection for role-based alert routing."""
+    cfg = settings or get_settings()
+    target_db = db if db is not None else get_database(cfg)
+    return target_db[cfg.oncall_collection]
+
+
+def get_control_state_collection(
+    db: Database[dict[str, Any]] | None = None,
+    settings: GridSettings | None = None,
+) -> Collection[dict[str, Any]]:
+    """Return the grid_control_state collection for live dashboard-to-runner commands."""
+    cfg = settings or get_settings()
+    target_db = db if db is not None else get_database(cfg)
+    return target_db[cfg.control_state_collection]
+
+
 def check_connection(
     settings: GridSettings | None = None,
     client: MongoClient[dict[str, Any]] | None = None,

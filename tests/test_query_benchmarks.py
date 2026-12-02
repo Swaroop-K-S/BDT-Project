@@ -1,15 +1,15 @@
-"""Tests for src/db/indexes.py and scripts/benchmark_queries.py."""
+"""Tests for src/db/indexes.py and unified scripts/benchmarks/benchmark_ingest_agg.py."""
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any
 
-from scripts.benchmark_queries import (
-    build_workloads,
+from scripts.benchmarks.benchmark_ingest_agg import (
+    build_query_workloads,
     extract_explain_stats,
-    render_console_table,
-    render_markdown_report,
+    render_benchmark_markdown_report,
+    render_console_comparison_table,
 )
 from src.config import GridSettings
 from src.db.collections import initialize_collections
@@ -92,7 +92,7 @@ def test_extract_explain_stats_handles_find_and_timeseries_aggregate() -> None:
 
 def test_build_workloads_and_report_renderers(settings: GridSettings) -> None:
     anchor = datetime(2026, 11, 28, 16, 0, tzinfo=timezone.utc)
-    workloads = build_workloads(
+    workloads = build_query_workloads(
         settings,
         anchor_time=anchor,
         feeder_id="FDR11-RES-01-01-01",
@@ -104,52 +104,59 @@ def test_build_workloads_and_report_renderers(settings: GridSettings) -> None:
     assert "W3_feeder_peak_load_agg" in ids
     assert "W5_critical_snapshots_2h" in ids
 
+    comparisons = [
+        {
+            "id": "W5_critical_snapshots_2h",
+            "title": "CRITICAL risk_snapshots in last 2h sorted by risk_score",
+            "collection": "risk_snapshots",
+            "kind": "find",
+            "before": {
+                "executionTimeMillis": 4.0,
+                "wallTimeMillis": 5.0,
+                "totalDocsExamined": 684,
+                "totalKeysExamined": 0,
+                "nReturned": 12,
+                "scanType": "COLLSCAN",
+                "stages": ["SORT", "COLLSCAN"],
+                "indexNames": [],
+            },
+            "after": {
+                "executionTimeMillis": 0.5,
+                "wallTimeMillis": 1.0,
+                "totalDocsExamined": 12,
+                "totalKeysExamined": 12,
+                "nReturned": 12,
+                "scanType": "IXSCAN",
+                "stages": ["FETCH", "IXSCAN"],
+                "indexNames": ["idx_risk_level_window_score"],
+            },
+            "docs_examined_reduction_pct": 98.2,
+            "wall_speedup_x": 5.0,
+        }
+    ]
     sample_report = {
         "generated_at": anchor.isoformat(),
+        "backend": "mongodb",
         "database": settings.mongodb_db,
-        "anchor_time": anchor.isoformat(),
-        "feeder_id": "FDR11-RES-01-01-01",
-        "substation_id": "SUB-RES-01",
-        "iterations": 3,
-        "dataset": {
-            "telemetry_count": 82080,
-            "risk_snapshots_count": 684,
-            "incidents_count": 14,
+        "total_assets": 57,
+        "total_telemetry_docs": 82080,
+        "window_start": anchor.isoformat(),
+        "window_end": anchor.isoformat(),
+        "ingestion_by_batch_size": [],
+        "best_batch_size": 5000,
+        "scale_tiers": [],
+        "risk_aggregation": {
+            "mode": "merge",
+            "snapshots_written": 57,
+            "first_run_ms": 100.0,
+            "idempotent_rerun_ms": 95.0,
+            "idempotent_count_match": True,
         },
-        "index_definitions": get_index_definitions(settings),
-        "comparisons": [
-            {
-                "id": "W5_critical_snapshots_2h",
-                "title": "CRITICAL risk_snapshots in last 2h sorted by risk_score",
-                "collection": "risk_snapshots",
-                "kind": "find",
-                "before": {
-                    "executionTimeMillis": 4.0,
-                    "wallTimeMillis": 5.0,
-                    "totalDocsExamined": 684,
-                    "totalKeysExamined": 0,
-                    "nReturned": 12,
-                    "scanType": "COLLSCAN",
-                    "stages": ["SORT", "COLLSCAN"],
-                    "indexNames": [],
-                },
-                "after": {
-                    "executionTimeMillis": 0.5,
-                    "wallTimeMillis": 1.0,
-                    "totalDocsExamined": 12,
-                    "totalKeysExamined": 12,
-                    "nReturned": 12,
-                    "scanType": "IXSCAN",
-                    "stages": ["FETCH", "IXSCAN"],
-                    "indexNames": ["idx_risk_level_window_score"],
-                },
-                "docs_examined_reduction_pct": 98.2,
-                "wall_speedup_x": 5.0,
-            }
-        ],
+        "index_benchmarks": {"available": True, "iterations": 3, "comparisons": comparisons},
+        "storage": {},
     }
-    table = render_console_table(sample_report)
-    md = render_markdown_report(sample_report)
+    table = render_console_comparison_table(comparisons)
+    md = render_benchmark_markdown_report(sample_report)
     assert "COLLSCAN" in table and "IXSCAN" in table
     assert "idx_risk_level_window_score" in md
     assert "98.2%" in md

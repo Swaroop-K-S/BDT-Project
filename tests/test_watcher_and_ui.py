@@ -1,4 +1,4 @@
-"""Tests for Change Stream alert watcher (src/alerts/watcher.py) and Streamlit UI (src/ui/app.py)."""
+"""Tests for Change Stream alert watcher (src/alerts/watcher.py) and Streamlit UI (src/ui/dashboard.py)."""
 
 from __future__ import annotations
 
@@ -22,12 +22,12 @@ from src.alerts.watcher import (
 )
 from src.config import GridSettings
 from src.db.connection import get_incidents_collection
-from src.ui.app import (
-    build_demo_control_room_db,
+from src.ui.dashboard import (
+    _load_dashboard_frames,
+    build_demo_database,
     build_feeder_rollup_df,
     compute_kpis,
-    load_asset_timeseries,
-    load_control_room_data,
+    load_asset_telemetry_df,
 )
 
 
@@ -287,26 +287,26 @@ def test_watcher_clean_shutdown_and_incident_manager_event_routing(
 def test_ui_data_helpers_and_cli_check(
     settings: GridSettings, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from src.ui import app as ui_app
+    from src.ui import dashboard as ui_dash
 
-    demo_db, _ = build_demo_control_room_db(records=1140, settings=settings)
-    data = load_control_room_data(demo_db, settings)
-    kpis = compute_kpis(data["snapshots_df"], data["incidents_df"])
+    demo_db, _ = build_demo_database(duration_minutes=20, settings=settings)
+    data = _load_dashboard_frames(demo_db, settings)
+    kpis = compute_kpis(data["risk_df"], data["incidents_df"])
     assert kpis["total_assets"] == 57
     assert kpis["peak_feeder_load_pct"] > 0.0
     assert kpis["avg_oil_temp_c"] is not None
 
-    rollup = build_feeder_rollup_df(data["snapshots_df"])
+    rollup = build_feeder_rollup_df(data["risk_df"])
     assert not rollup.empty
     assert "triggered_reasons" in rollup.columns
     assert "recommended_action" in rollup.columns
 
-    top_asset = data["snapshots_df"].sort_values("risk_score", ascending=False).iloc[0]["asset_id"]
-    ts_df = load_asset_timeseries(demo_db, settings, top_asset)
+    top_asset = data["risk_df"].sort_values("risk_score", ascending=False).iloc[0]["asset_id"]
+    ts_df = load_asset_telemetry_df(demo_db, settings, top_asset)
     assert not ts_df.empty
-    assert "active_power_kw" in ts_df.columns
+    assert "load_kw" in ts_df.columns
 
-    assert ui_app.main(["--check"]) == 0
+    assert ui_dash.main(["--check"]) == 0
     out = capsys.readouterr().out
     payload = json.loads(out[out.index("{\n") :])
     assert payload["status"] == "ok"

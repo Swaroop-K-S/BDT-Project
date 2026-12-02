@@ -38,7 +38,7 @@ from pymongo.database import Database
 from pymongo.errors import BulkWriteError, ConnectionFailure, OperationFailure
 
 from scripts.seed_topology import generate_hierarchical_topology, seed_topology
-from src.config import GridSettings
+from src.config import GridSettings, get_settings
 from src.db.collections import initialize_collections
 from src.db.connection import (
     close_mongo_client,
@@ -47,13 +47,65 @@ from src.db.connection import (
     get_topology_collection,
 )
 from src.logging_utils import configure_logging, get_logger
-from src.models import AssetType, BreakerState, EventFlag, GridAsset, GridTelemetryRecord
+from src.models import (
+    AssetType,
+    BreakerState,
+    EventFlag,
+    GridAsset,
+    GridTelemetryRecord,
+    TelemetryMetadata,
+    TelemetryReading,
+)
 
 logger = get_logger(__name__)
 
 ScenarioName = Literal["baseline", "evening_peak_heatwave"]
+FaultProfile = Literal["normal", "mixed_stress", "extreme_storm"]
 SCENARIOS: tuple[str, ...] = ("baseline", "evening_peak_heatwave")
+FAULT_PROFILES: tuple[str, ...] = ("normal", "mixed_stress", "extreme_storm")
 ZONES: tuple[str, ...] = ("residential", "commercial", "industrial")
+
+# Canonical BSON field order for MongoDB Time Series bucket compression:
+# identical metaField key order prevents bucket fragmentation; consistent measurement
+# key order improves columnar block compression.
+_META_KEY_ORDER: tuple[str, ...] = ("asset_id", "feeder_id", "substation_id", "zone_type")
+_TOP_LEVEL_PREFIX: tuple[str, ...] = ("_id", "timestamp", "metadata")
+
+
+def canonicalize_telemetry_doc(doc: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a telemetry document with deterministic metaField and field order."""
+    ordered: dict[str, Any] = {}
+    for key in _TOP_LEVEL_PREFIX:
+        if key not in doc:
+            continue
+        if key == "metadata" and isinstance(doc["metadata"], dict):
+            raw_meta = doc["metadata"]
+            meta_ordered: dict[str, Any] = {}
+            for mk in _META_KEY_ORDER:
+                if mk in raw_meta:
+                    meta_ordered[mk] = raw_meta[mk]
+            for mk in sorted(k for k in raw_meta if k not in meta_ordered):
+                meta_ordered[mk] = raw_meta[mk]
+            ordered["metadata"] = meta_ordered
+        else:
+            ordered[key] = doc[key]
+    for key in sorted(k for k in doc if k not in ordered):
+        ordered[key] = doc[key]
+    return ordered
+
+
+def group_batch_by_metafield(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Canonicalize field order and group documents by identical Time Series ``metaField`` values."""
+    canonical = [canonicalize_telemetry_doc(d) for d in docs]
+    return sorted(
+        canonical,
+        key=lambda d: (
+            str((d.get("metadata") or {}).get("substation_id", "")),
+            str((d.get("metadata") or {}).get("feeder_id", "")),
+            str((d.get("metadata") or {}).get("asset_id", "")),
+            d.get("timestamp", ""),
+        ),
+    )
 
 SQRT3 = math.sqrt(3.0)
 LV_NOMINAL_V = 415.0
@@ -865,18 +917,10 @@ class BulkTelemetryLoader:
     def write_batch(self, docs: list[dict[str, Any]]) -> tuple[int, int]:
         """Write one batch; returns (inserted, failed). Never raises for write failures."""
         stats = self.stats
-        if self.group_by_meta and len(docs) > 1:
-            pending = sorted(
-                docs,
-                key=lambda d: (
-                    str((d.get("metadata") or {}).get("substation_id", "")),
-                    str((d.get("metadata") or {}).get("feeder_id", "")),
-                    str((d.get("metadata") or {}).get("asset_id", "")),
-                    d.get("timestamp", ""),
-                ),
-            )
+        if self.group_by_meta and docs:
+            pending = group_batch_by_metafield(docs)
         else:
-            pending = list(docs)
+            pending = [canonicalize_telemetry_doc(d) for d in docs]
         inserted = failed = 0
         attempt = 0
 
@@ -1001,7 +1045,7 @@ class BulkTelemetryLoader:
 
 
 # --------------------------------------------------------------------------------------
-# Orchestration helpers (shared with scripts/benchmark_ingest.py)
+# Orchestration helpers (shared with scripts/benchmarks/benchmark_ingest_agg.py)
 # --------------------------------------------------------------------------------------
 
 
@@ -1198,6 +1242,190 @@ def open_target_database(settings: GridSettings, in_memory: bool = False) -> Ite
             yield get_database(settings)
         finally:
             close_mongo_client()
+
+
+# --------------------------------------------------------------------------------------
+# Compact Fault-Profile SCADA Generator & MetaField-Grouped Batch Ingester
+# --------------------------------------------------------------------------------------
+
+
+def _assign_fault_scenarios(
+    assets: list[GridAsset],
+    fault_profile: FaultProfile,
+) -> dict[str, str]:
+    """Deterministically assign stress/fault scenarios to selected assets."""
+    if fault_profile == "normal" or not assets:
+        return {}
+
+    sorted_assets = sorted(assets, key=lambda a: a.asset_id)
+    assignments: dict[str, str] = {}
+
+    if fault_profile == "mixed_stress":
+        scenarios = ["thermal_overload", "voltage_sag", "frequency_drift", "line_trip_cascade"]
+        for idx, scenario in enumerate(scenarios):
+            if idx < len(sorted_assets):
+                assignments[sorted_assets[idx].asset_id] = scenario
+    elif fault_profile == "extreme_storm":
+        scenarios = [
+            "thermal_overload",
+            "voltage_sag",
+            "frequency_drift",
+            "line_trip_cascade",
+            "thermal_overload",
+            "line_trip_cascade",
+        ]
+        for idx, asset in enumerate(sorted_assets):
+            if idx % 3 == 0:
+                assignments[asset.asset_id] = scenarios[(idx // 3) % len(scenarios)]
+    return assignments
+
+
+def generate_telemetry_readings(
+    assets: list[GridAsset],
+    duration_minutes: int = 30,
+    interval_seconds: int = 60,
+    end_time: datetime | None = None,
+    fault_profile: FaultProfile = "mixed_stress",
+    nominal_frequency_hz: float = 50.0,
+    seed: int = 42,
+) -> Iterator[TelemetryReading]:
+    """Yield realistic time-ordered TelemetryReading models across all grid assets."""
+    if duration_minutes <= 0 or interval_seconds <= 0:
+        raise ValueError("duration_minutes and interval_seconds must be positive.")
+
+    rng = random.Random(seed)
+    end_dt = (end_time or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
+    start_dt = end_dt - timedelta(minutes=duration_minutes)
+
+    total_steps = max(1, int((duration_minutes * 60) // interval_seconds))
+    fault_map = _assign_fault_scenarios(assets, fault_profile)
+
+    for step in range(total_steps):
+        ts = start_dt + timedelta(seconds=step * interval_seconds)
+        hour_frac = ts.hour + ts.minute / 60.0
+        diurnal_factor = 0.60 + 0.16 * math.sin((hour_frac - 9.0) * math.pi / 12.0)
+        progress = step / max(1, total_steps - 1)
+
+        for asset in assets:
+            scenario = fault_map.get(asset.asset_id)
+            zone_bias = {"industrial": 0.06, "commercial": 0.03, "residential": -0.02}[
+                asset.zone_type.value
+            ]
+            utilization_pct = (diurnal_factor + zone_bias + rng.uniform(-0.04, 0.04)) * 100.0
+            voltage_pu = 1.00 + rng.uniform(-0.018, 0.018)
+            frequency_hz = nominal_frequency_hz + rng.uniform(-0.03, 0.03)
+            ambient_c = 30.0 + rng.uniform(-1.5, 1.5)
+            oil_temp_c = ambient_c + (utilization_pct / 100.0) ** 1.6 * 46.0
+            breaker_status = BreakerState.CLOSED
+            power_factor = round(min(1.0, max(0.85, 0.95 + rng.uniform(-0.02, 0.02))), 3)
+
+            if scenario and progress >= 0.4:
+                severity_ramp = min(1.0, (progress - 0.4) / 0.45)
+                if scenario == "thermal_overload":
+                    utilization_pct = 92.0 + 26.0 * severity_ramp + rng.uniform(-1.5, 2.0)
+                    oil_temp_c = asset.max_oil_temp_c + 12.0 * severity_ramp + rng.uniform(-1.0, 2.0)
+                    voltage_pu -= 0.03 * severity_ramp
+                elif scenario == "voltage_sag":
+                    voltage_pu = 0.95 - 0.08 * severity_ramp + rng.uniform(-0.008, 0.008)
+                    utilization_pct += 14.0 * severity_ramp
+                    power_factor = round(max(0.75, 0.88 - 0.08 * severity_ramp), 3)
+                elif scenario == "frequency_drift":
+                    drift_sign = -1.0 if step % 2 == 0 else 1.0
+                    frequency_hz = nominal_frequency_hz + drift_sign * (0.18 + 0.28 * severity_ramp)
+                    utilization_pct += 10.0 * severity_ramp
+                elif scenario == "line_trip_cascade":
+                    utilization_pct = 96.0 + 20.0 * severity_ramp + rng.uniform(-2.0, 3.0)
+                    oil_temp_c = asset.max_oil_temp_c + 8.0 * severity_ramp
+                    voltage_pu = 0.93 - 0.05 * severity_ramp
+                    if progress >= 0.75 and step == total_steps - 1:
+                        breaker_status = BreakerState.TRIPPED
+                        utilization_pct = 0.0
+
+            utilization_pct = round(max(0.0, min(200.0, utilization_pct)), 2)
+            load_kva = round(asset.rated_kva * (utilization_pct / 100.0), 2)
+            load_mw = round((load_kva * power_factor) / 1000.0, 4)
+            current_a = round(asset.max_current_a * (utilization_pct / 100.0), 2)
+            voltage_pu = round(max(0.5, min(1.3, voltage_pu)), 4)
+            voltage_kv = round(asset.voltage_kv * voltage_pu, 3)
+            frequency_hz = round(max(45.0, min(65.0, frequency_hz)), 4)
+            oil_temp_c = round(max(-20.0, min(180.0, oil_temp_c)), 2)
+
+            yield TelemetryReading(
+                timestamp=ts,
+                metadata=TelemetryMetadata(
+                    asset_id=asset.asset_id,
+                    feeder_id=asset.feeder_id,
+                    substation_id=asset.substation_id,
+                    zone_type=asset.zone_type,
+                ),
+                load_kva=load_kva,
+                load_mw=load_mw,
+                current_a=current_a,
+                utilization_pct=utilization_pct,
+                voltage_kv=voltage_kv,
+                voltage_pu=voltage_pu,
+                frequency_hz=frequency_hz,
+                oil_temp_c=oil_temp_c,
+                power_factor=power_factor,
+                breaker_status=breaker_status,
+                fault_scenario=scenario,
+            )
+
+
+def ingest_telemetry_batches(
+    db: Database[dict[str, Any]],
+    readings: Iterable[TelemetryReading],
+    batch_size: int = 1000,
+    settings: GridSettings | None = None,
+    group_by_meta: bool = True,
+) -> dict[str, Any]:
+    """Bulk-insert telemetry readings grouped by metaField with canonical field ordering."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be >= 1.")
+
+    cfg = settings or get_settings()
+    collection = get_telemetry_collection(db=db, settings=cfg)
+    t0 = time.perf_counter()
+
+    batch: list[dict[str, Any]] = []
+    inserted = 0
+    batches_written = 0
+
+    for reading in readings:
+        batch.append(reading.to_mongo_doc())
+        if len(batch) >= batch_size:
+            payload = (
+                group_batch_by_metafield(batch)
+                if group_by_meta
+                else [canonicalize_telemetry_doc(d) for d in batch]
+            )
+            res = collection.insert_many(payload, ordered=False)
+            inserted += len(res.inserted_ids)
+            batches_written += 1
+            batch.clear()
+
+    if batch:
+        payload = (
+            group_batch_by_metafield(batch)
+            if group_by_meta
+            else [canonicalize_telemetry_doc(d) for d in batch]
+        )
+        res = collection.insert_many(payload, ordered=False)
+        inserted += len(res.inserted_ids)
+        batches_written += 1
+
+    elapsed_s = max(time.perf_counter() - t0, 1e-6)
+    stats = {
+        "collection": cfg.telemetry_collection,
+        "inserted_docs": inserted,
+        "batches": batches_written,
+        "batch_size": batch_size,
+        "grouped_by_metafield": group_by_meta,
+        "elapsed_seconds": round(elapsed_s, 4),
+        "docs_per_second": round(inserted / elapsed_s, 1),
+    }
+    logger.info("Telemetry batch ingestion completed", extra=stats)
+    return stats
 
 
 def _build_parser() -> argparse.ArgumentParser:

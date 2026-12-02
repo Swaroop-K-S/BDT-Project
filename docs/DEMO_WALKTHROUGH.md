@@ -60,7 +60,7 @@ python -m src.ingest.simulator --records 25000 --days 2 --interval-sec 60 --batc
 
 *(Alternative 5-second burst if you want immediate extreme storm breaker trips in the last 30 minutes:)*
 ```powershell
-python -m src.ingest.telemetry_simulator --duration-minutes 30 --interval-seconds 60 --fault-profile extreme_storm
+python -m scripts.run_pipeline --mode end-to-end --duration-minutes 30 --interval-seconds 60 --fault-profile extreme_storm
 ```
 
 **What to point out:**
@@ -75,7 +75,7 @@ python -m src.ingest.telemetry_simulator --duration-minutes 30 --interval-second
 
 ```powershell
 # Execute $setWindowFields rolling-average/slope + $lookup + $merge risk assessment and verify idempotency
-python -m scripts.run_risk_assessment --window-minutes 90 --rolling-minutes 15 --as-of latest --top 8 --verify-idempotency
+python -m scripts.run_pipeline --mode assess-only --window-minutes 90 --rolling-minutes 15 --as-of latest --top 8 --verify-idempotency
 ```
 
 *(Optional 10-second deep dive into the 5-factor formula in `src/risk/scoring.py`:)*
@@ -97,7 +97,7 @@ python -m src.risk.scoring --avg-util 88 --max-util 108 --voltage-dev 0.07 --fre
    - Point out the structured `HIGH` / `CRITICAL` alert records captured live from `risk_snapshots` via MongoDB Change Streams.
    - Note that the watcher atomically saves its resume token to `.data/change_stream_token.json` and appends alerts to `reports/alerts_stream.jsonl`. Restarting the watcher resumes right where it left off (or resets cleanly with `--reset-token`).
 2. **Acknowledge an active incident in Terminal 3:**
-   Copy one `incident_id` printed by Terminal 1 (or the sample incident output from `run_risk_assessment`):
+   Copy one `incident_id` printed by Terminal 1 (or the sample incident output from `scripts.run_pipeline --mode assess-only`):
    ```powershell
    # Acknowledge an OPEN incident as a control-room operator
    python -m src.alerts.incident_manager --acknowledge <INCIDENT_ID> --operator lead-dispatch
@@ -139,5 +139,5 @@ python -m src.risk.scoring --avg-util 88 --max-util 108 --voltage-dev 0.07 --fre
 
 If MongoDB is unavailable during the presentation, every core capability can still be demonstrated cleanly:
 - **Dashboard Demo Mode**: Open `streamlit run src/ui/dashboard.py` and switch the sidebar Data Source to **In-Memory Demo (Offline)** (or set `$env:GRID_UI_DEMO_ONLY = "1"`).
-- **Offline Pipeline & Benchmarks**: Append `--in-memory` to `scripts.run_pipeline`, `scripts.run_risk_assessment`, or `scripts.benchmarks.benchmark_ingest_agg`.
-- **Full Automated Verification**: Run `pytest -v` (`70/70` passing tests covering schema, simulation, risk pipelines, Change Stream resume tokens, benchmarks, and UI).
+- **Offline Pipeline & Benchmarks**: Append `--in-memory` to `scripts.run_pipeline` or `scripts.benchmarks.benchmark_ingest_agg`.
+- **Full Automated Verification**: Run `pytest -v -W error::DeprecationWarning` (all passing tests covering schema, simulation, modular risk engine, cascading risk, Change Stream resume tokens, benchmarks, sharding, and UI).

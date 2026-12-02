@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from dataclasses import dataclass
+from typing import Any, Literal
 
 from src.config import GridSettings, get_settings
 from src.logging_utils import configure_logging, get_logger
@@ -12,12 +13,26 @@ from src.models import RiskFactors, RiskTier
 
 logger = get_logger(__name__)
 
+RiskLevel = Literal["NORMAL", "WATCH", "HIGH", "CRITICAL"]
+
 # Component weights sum to 1.0
 WEIGHT_THERMAL = 0.30
 WEIGHT_VOLTAGE = 0.22
 WEIGHT_FREQUENCY = 0.16
 WEIGHT_TEMPERATURE = 0.17
 WEIGHT_BREAKER = 0.15
+
+# Operational risk_level thresholds (0-100 scale) for windowed trend assessment
+WATCH_THRESHOLD = 35.0
+HIGH_THRESHOLD = 60.0
+CRITICAL_THRESHOLD = 80.0
+
+LEVEL_TO_TIER: dict[str, str] = {
+    "NORMAL": "LOW",
+    "WATCH": "MODERATE",
+    "HIGH": "HIGH",
+    "CRITICAL": "CRITICAL",
+}
 
 
 def _clamp(value: float, low: float = 0.0, high: float = 100.0) -> float:
@@ -151,6 +166,167 @@ def evaluate_asset_risk(
         risk_tier=tier,
         dominant_driver=dominant_driver,
     )
+
+
+def score_windowed_asset_metrics(
+    *,
+    peak_apparent_kva: float,
+    peak_current_a: float,
+    rated_kva: float,
+    max_current_a: float,
+    current_slope_a_per_hr: float,
+    max_oil_temp_c: float | None,
+    max_oil_temp_limit_c: float,
+    oil_slope_c_per_hr: float,
+    max_voltage_dev_pu: float,
+    min_power_factor: float | None,
+    voltage_sag_count: int,
+    harmonic_spike_count: int,
+    breaker_trip_count: int,
+    criticality_weight: float = 1.0,
+) -> dict[str, Any]:
+    """Compute windowed operational sub-scores, risk_level, reasons, and operator action.
+
+    Matches the exact mathematical semantics of the MongoDB ``$setWindowFields``
+    aggregation pipeline in ``src.risk.pipeline_builder.build_risk_pipeline``.
+    """
+    safe_rated_kva = max(1.0, float(rated_kva))
+    safe_max_curr = max(1.0, float(max_current_a))
+    safe_oil_limit = max(1.0, float(max_oil_temp_limit_c))
+    has_oil = max_oil_temp_c is not None
+    safe_min_pf = float(min_power_factor) if min_power_factor is not None else 1.0
+
+    load_util_ratio = round(max(peak_apparent_kva / safe_rated_kva, peak_current_a / safe_max_curr), 4)
+    current_ramp_ratio = max(0.0, current_slope_a_per_hr / safe_max_curr)
+
+    if load_util_ratio <= 0.65:
+        base_load = 0.0
+    elif load_util_ratio <= 1.0:
+        base_load = ((load_util_ratio - 0.65) / 0.35) * 60.0
+    else:
+        base_load = 60.0 + ((load_util_ratio - 1.0) / 0.30) * 40.0
+    ramp_add = min(12.0, max(0.0, current_ramp_ratio - 0.20) * 15.0)
+    load_stress_score = round(_clamp(base_load + ramp_add), 2)
+
+    oil_ratio = (float(max_oil_temp_c) / safe_oil_limit) if (has_oil and max_oil_temp_c is not None) else 0.0
+    if not has_oil:
+        thermal_stress_index = 0.0
+    else:
+        if oil_ratio <= 0.65:
+            base_th = 0.0
+        elif oil_ratio <= 0.95:
+            base_th = ((oil_ratio - 0.65) / 0.30) * 65.0
+        else:
+            base_th = 65.0 + ((oil_ratio - 0.95) / 0.20) * 35.0
+        slope_add = min(25.0, max(0.0, oil_slope_c_per_hr - 3.0) * 2.0)
+        thermal_stress_index = round(_clamp(base_th + slope_add), 2)
+
+    v_pen = min(35.0, max(0.0, max_voltage_dev_pu - 0.03) / 0.09 * 35.0)
+    pf_pen = min(20.0, max(0.0, 0.92 - safe_min_pf) / 0.14 * 20.0)
+    pq_penalty = round(
+        _clamp(
+            v_pen
+            + pf_pen
+            + min(30.0, voltage_sag_count * 10.0)
+            + min(25.0, harmonic_spike_count * 12.0)
+            + min(65.0, breaker_trip_count * 45.0)
+        ),
+        2,
+    )
+
+    if has_oil:
+        weighted = 0.40 * load_stress_score + 0.35 * thermal_stress_index + 0.25 * pq_penalty
+    else:
+        weighted = 0.55 * load_stress_score + 0.45 * pq_penalty
+    peak_sub = max(load_stress_score, thermal_stress_index, pq_penalty)
+    crit_mult = 1.0 + 0.15 * (criticality_weight - 1.0)
+    risk_score = round(_clamp(max(weighted, 0.85 * peak_sub) * crit_mult), 2)
+
+    if risk_score >= CRITICAL_THRESHOLD:
+        risk_level: RiskLevel = "CRITICAL"
+    elif risk_score >= HIGH_THRESHOLD:
+        risk_level = "HIGH"
+    elif risk_score >= WATCH_THRESHOLD:
+        risk_level = "WATCH"
+    else:
+        risk_level = "NORMAL"
+
+    reasons: list[str] = []
+    if breaker_trip_count > 0:
+        reasons.append(f"Breaker trip event(s) detected ({breaker_trip_count} trips in window)")
+    if load_util_ratio >= 0.85:
+        reasons.append(f"Elevated load utilization at {load_util_ratio * 100.0:.1f}% of rated capacity")
+    if current_ramp_ratio >= 0.25:
+        reasons.append(f"Rapid load ramp detected (+{current_slope_a_per_hr:.1f} A/hr)")
+    if has_oil and max_oil_temp_c is not None and oil_ratio >= 0.85:
+        reasons.append(
+            f"Oil temperature reached {max_oil_temp_c:.1f}C ({oil_ratio * 100.0:.1f}% of {safe_oil_limit:.1f}C limit)"
+        )
+    if has_oil and oil_slope_c_per_hr >= 5.0:
+        reasons.append(f"Rapid oil temperature rise (+{oil_slope_c_per_hr:.1f} C/hr)")
+    if voltage_sag_count > 0 or max_voltage_dev_pu >= 0.06:
+        reasons.append(
+            f"Voltage sag/deviation observed (max {max_voltage_dev_pu:.3f} pu, {voltage_sag_count} sag events)"
+        )
+    if harmonic_spike_count > 0:
+        reasons.append(f"Harmonic distortion spike(s) recorded ({harmonic_spike_count} events)")
+    if safe_min_pf < 0.88:
+        reasons.append(f"Low power factor observed (min PF {safe_min_pf:.3f})")
+    if not reasons:
+        reasons.append("All monitored electrical and thermal parameters within nominal operating limits")
+
+    if breaker_trip_count > 0:
+        dominant = "breaker_trip"
+        action = (
+            "Dispatch field crew for fault patrol, inspect relay trip logs, "
+            "and execute feeder reconfiguration via adjacent tie switches."
+        )
+    elif has_oil and thermal_stress_index >= 65.0:
+        dominant = "thermal_stress"
+        action = (
+            "Shift downstream load to adjacent feeder, inspect transformer "
+            "cooling fans/radiators, and schedule oil DGA inspection."
+        )
+    elif load_util_ratio >= 1.0:
+        dominant = "load_overload"
+        action = (
+            "Initiate immediate load shifting via tie-switch reconfiguration "
+            "or demand-response curtailment to relieve overloaded asset."
+        )
+    elif voltage_sag_count > 0 or safe_min_pf < 0.88:
+        dominant = "power_quality"
+        action = (
+            "Switch in feeder capacitor banks, verify substation OLTC tap "
+            "range, and inspect upstream feeder for voltage drop sources."
+        )
+    elif harmonic_spike_count > 0:
+        dominant = "power_quality"
+        action = (
+            "Inspect nonlinear industrial/commercial loads on feeder and "
+            "verify harmonic filter bank status."
+        )
+    elif risk_score >= WATCH_THRESHOLD:
+        dominant = "thermal_stress" if thermal_stress_index >= load_stress_score else "load_overload"
+        action = (
+            "Increase SCADA monitoring cadence, track 15-minute load/oil "
+            "trends, and pre-stage feeder load-transfer switching plan."
+        )
+    else:
+        dominant = "nominal"
+        action = "Continue standard automated SCADA monitoring; no operator action required."
+
+    return {
+        "load_utilization_ratio": load_util_ratio,
+        "load_stress_score": load_stress_score,
+        "thermal_stress_index": thermal_stress_index,
+        "power_quality_penalty": pq_penalty,
+        "risk_score": risk_score,
+        "risk_level": risk_level,
+        "risk_tier": LEVEL_TO_TIER[risk_level],
+        "dominant_driver": dominant,
+        "triggered_reasons": reasons,
+        "recommended_action": action,
+    }
 
 
 def _build_parser() -> argparse.ArgumentParser:

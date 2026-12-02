@@ -281,17 +281,31 @@ def test_run_simulation_ingest_and_risk_engine_compatibility(mock_db: Any, setti
     assert summary["snapshots_written"] == 57
 
 
-def test_benchmark_cli_in_memory(capsys: pytest.CaptureFixture[str]) -> None:
-    from scripts import benchmark_ingest
+def test_benchmark_cli_in_memory(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    from scripts.benchmarks import benchmark_ingest_agg
 
-    code = benchmark_ingest.main(
-        ["--records", "570", "--batch-size", "200", "--scenario", "evening_peak_heatwave",
-         "--end-time", "2026-11-28T16:00:00Z", "--in-memory", "--json"]
+    md_path = tmp_path / "benchmark_report.md"
+    code = benchmark_ingest_agg.main(
+        [
+            "--duration-minutes",
+            "5",
+            "--interval-seconds",
+            "60",
+            "--batch-sizes",
+            "200",
+            "--record-counts",
+            "570",
+            "--skip-index-benchmark",
+            "--output-md",
+            str(md_path),
+            "--in-memory",
+        ]
     )
     out = capsys.readouterr().out
-    report = json.loads(out[out.index("{\n"):])
+    report = json.loads(out[out.index("{\n") :])
     assert code == 0
-    assert report["ingest"]["inserted"] == 570
-    assert report["collection_count_delta"] == 570
-    assert report["records_per_second"] > 0
-    assert "available" in report["storage"]
+    assert report["total_telemetry_docs"] == 570
+    assert report["peak_ingest_docs_per_second"] > 0
+    assert md_path.exists()

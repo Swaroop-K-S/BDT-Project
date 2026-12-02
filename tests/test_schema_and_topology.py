@@ -80,7 +80,7 @@ def test_initialize_and_list_collections_indexes_idempotent(
     mock_db: Any, settings: GridSettings
 ) -> None:
     first = initialize_collections(mock_db, settings)
-    assert len(first["created_collections"]) == 4
+    assert len(first["created_collections"]) == 6
 
     second = initialize_collections(mock_db, settings)
     assert second["created_collections"] == []
@@ -89,6 +89,8 @@ def test_initialize_and_list_collections_indexes_idempotent(
         "grid_telemetry",
         "risk_snapshots",
         "grid_incidents",
+        "oncall_contacts",
+        "grid_control_state",
     }
 
     inspected = list_collections_and_indexes(mock_db, settings)
@@ -97,6 +99,8 @@ def test_initialize_and_list_collections_indexes_idempotent(
         idx_names = {idx["name"] for idx in inspected["collections"][coll_name]["indexes"]}
         assert "_id_" in idx_names
         assert len(idx_names) >= 3
+    for coll_name in ("oncall_contacts", "grid_control_state"):
+        assert inspected["collections"][coll_name]["exists"] is True
 
 
 def test_seed_topology_hierarchy_zones_and_idempotency(

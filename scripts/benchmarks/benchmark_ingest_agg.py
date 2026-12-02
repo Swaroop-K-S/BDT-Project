@@ -22,8 +22,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from scripts.benchmark_ingest import collect_storage_metrics
-from scripts.benchmark_queries import extract_explain_stats
 from scripts.seed_topology import generate_hierarchical_topology, seed_topology
 from src.config import GridSettings
 from src.db.collections import initialize_collections
@@ -37,13 +35,28 @@ from src.db.indexes import create_indexes, drop_custom_indexes
 from src.ingest.simulator import (
     BulkTelemetryLoader,
     GridTelemetrySimulator,
+    generate_telemetry_readings,
+    ingest_telemetry_batches,
     resolve_simulation_window,
 )
-from src.ingest.telemetry_simulator import generate_telemetry_readings, ingest_telemetry_batches
 from src.logging_utils import configure_logging, get_logger
-from src.risk.aggregator import build_risk_aggregation_pipeline, run_risk_aggregation
+from src.risk.pipeline_builder import build_risk_aggregation_pipeline
+from src.risk.risk_runner import run_risk_aggregation
 
 logger = get_logger(__name__)
+
+_COLLSTATS_KEYS: tuple[str, ...] = (
+    "ns",
+    "count",
+    "size",
+    "avgObjSize",
+    "storageSize",
+    "freeStorageSize",
+    "totalIndexSize",
+    "totalSize",
+    "nindexes",
+    "indexSizes",
+)
 
 
 def _is_mongomock(db: Any) -> bool:
@@ -53,6 +66,8 @@ def _is_mongomock(db: Any) -> bool:
 def _plain_num(value: Any) -> Any:
     if isinstance(value, (int, float, str, bool)) or value is None:
         return value
+    if isinstance(value, dict):
+        return {k: _plain_num(v) for k, v in value.items()}
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -68,6 +83,235 @@ def _human_bytes(value: Any) -> str:
             return f"{size:,.1f} {unit}" if unit != "B" else f"{int(size):,} B"
         size /= 1024.0
     return f"{size:,.1f} TiB"
+
+
+def collect_storage_metrics(
+    db: Any,
+    collection_name: str,
+    document_count: int,
+) -> dict[str, Any]:
+    """Run ``collStats`` and extract storage + Time Series bucket metrics."""
+    try:
+        raw = db.command("collStats", collection_name)
+    except Exception as exc:
+        logger.warning("collStats unavailable", extra={"collection": collection_name, "reason": str(exc)})
+        return {"available": False, "reason": f"{type(exc).__name__}: {exc}"}
+
+    metrics: dict[str, Any] = {"available": True}
+    for key in _COLLSTATS_KEYS:
+        if key in raw:
+            metrics[key] = _plain_num(raw[key])
+    timeseries = raw.get("timeseries")
+    if isinstance(timeseries, dict):
+        metrics["timeseries"] = {
+            k: _plain_num(v)
+            for k, v in timeseries.items()
+            if isinstance(_plain_num(v), (int, float, str, bool))
+        }
+
+    size = metrics.get("size")
+    storage = metrics.get("storageSize")
+    total = metrics.get("totalSize")
+    metrics["document_count"] = document_count
+    if isinstance(size, (int, float)) and isinstance(storage, (int, float)) and storage > 0:
+        metrics["compression_ratio"] = round(size / storage, 2)
+    if isinstance(storage, (int, float)) and document_count > 0:
+        metrics["storage_bytes_per_record"] = round(storage / document_count, 2)
+    if isinstance(total, (int, float)) and document_count > 0:
+        metrics["total_bytes_per_record"] = round(total / document_count, 2)
+    return metrics
+
+
+def _collect_plan_nodes(node: Any, stages: list[str], index_names: list[str]) -> None:
+    if isinstance(node, dict):
+        stage = node.get("stage")
+        if isinstance(stage, str) and stage not in stages:
+            stages.append(stage)
+        idx_name = node.get("indexName")
+        if isinstance(idx_name, str) and idx_name not in index_names:
+            index_names.append(idx_name)
+        for key in ("inputStage", "queryPlan", "winningPlan", "executionStages", "outerStage", "innerStage"):
+            if key in node:
+                _collect_plan_nodes(node[key], stages, index_names)
+        for key in ("inputStages", "shards"):
+            val = node.get(key)
+            if isinstance(val, list):
+                for child in val:
+                    _collect_plan_nodes(child, stages, index_names)
+            elif isinstance(val, dict):
+                for child in val.values():
+                    _collect_plan_nodes(child, stages, index_names)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_plan_nodes(item, stages, index_names)
+
+
+def extract_explain_stats(explain_doc: dict[str, Any], wall_ms: float = 0.0) -> dict[str, Any]:
+    """Extract normalized executionStats from a MongoDB find or aggregate explain document."""
+    stages: list[str] = []
+    index_names: list[str] = []
+    exec_stats: dict[str, Any] = {}
+    final_n_returned: int | None = None
+    total_exec_ms: float | None = None
+
+    if "executionStats" in explain_doc and isinstance(explain_doc["executionStats"], dict):
+        exec_stats = explain_doc["executionStats"]
+        _collect_plan_nodes(exec_stats.get("executionStages"), stages, index_names)
+        if not stages:
+            _collect_plan_nodes(explain_doc.get("queryPlanner"), stages, index_names)
+        final_n_returned = int(exec_stats.get("nReturned", 0))
+        total_exec_ms = float(exec_stats.get("executionTimeMillis", 0))
+    elif "stages" in explain_doc and isinstance(explain_doc["stages"], list):
+        sum_stage_ms = 0.0
+        for st in explain_doc["stages"]:
+            if not isinstance(st, dict):
+                continue
+            if "$cursor" in st and isinstance(st["$cursor"], dict):
+                cursor_doc = st["$cursor"]
+                c_stats = cursor_doc.get("executionStats", {})
+                if isinstance(c_stats, dict):
+                    exec_stats = c_stats
+                    _collect_plan_nodes(c_stats.get("executionStages"), stages, index_names)
+                _collect_plan_nodes(cursor_doc.get("queryPlanner"), stages, index_names)
+            else:
+                for k in st.keys():
+                    if k.startswith("$") and k not in stages:
+                        stages.append(k)
+            if "executionTimeMillisEstimate" in st:
+                sum_stage_ms = max(sum_stage_ms, float(st["executionTimeMillisEstimate"]))
+            if "nReturned" in st:
+                final_n_returned = int(st["nReturned"])
+        total_exec_ms = (
+            max(float(exec_stats.get("executionTimeMillis", 0)), sum_stage_ms)
+            if exec_stats
+            else sum_stage_ms
+        )
+
+    if any(s in {"IXSCAN", "COUNT_SCAN", "EXPRESS_IXSCAN"} for s in stages):
+        scan_type = "IXSCAN"
+    elif "CLUSTERED_IXSCAN" in stages:
+        scan_type = "CLUSTERED_SCAN"
+    elif "COLLSCAN" in stages:
+        scan_type = "COLLSCAN"
+    else:
+        scan_type = stages[0] if stages else "UNKNOWN"
+
+    return {
+        "executionTimeMillis": round(total_exec_ms if total_exec_ms is not None else wall_ms, 2),
+        "wallTimeMillis": round(wall_ms, 2),
+        "totalDocsExamined": int(exec_stats.get("totalDocsExamined", 0)),
+        "totalKeysExamined": int(exec_stats.get("totalKeysExamined", 0)),
+        "nReturned": int(
+            final_n_returned if final_n_returned is not None else exec_stats.get("nReturned", 0)
+        ),
+        "scanType": scan_type,
+        "stages": stages,
+        "indexNames": index_names,
+    }
+
+
+def build_query_workloads(
+    settings: GridSettings,
+    *,
+    anchor_time: datetime,
+    feeder_id: str,
+    substation_id: str,
+) -> list[dict[str, Any]]:
+    """Build representative 24h/2h query & aggregation workloads across grid collections."""
+    t_24h = anchor_time - timedelta(hours=24)
+    t_2h = anchor_time - timedelta(hours=2)
+    return [
+        {
+            "id": "W1_feeder_24h_lookup",
+            "title": "Feeder 24h time-series range lookup",
+            "collection": settings.telemetry_collection,
+            "kind": "find",
+            "filter": {"metadata.feeder_id": feeder_id, "timestamp": {"$gte": t_24h, "$lte": anchor_time}},
+            "sort": {"timestamp": -1},
+        },
+        {
+            "id": "W2_substation_24h_lookup",
+            "title": "Substation 24h time-series range lookup",
+            "collection": settings.telemetry_collection,
+            "kind": "find",
+            "filter": {"metadata.substation_id": substation_id, "timestamp": {"$gte": t_24h, "$lte": anchor_time}},
+            "sort": {"timestamp": -1},
+        },
+        {
+            "id": "W3_feeder_peak_load_agg",
+            "title": "Aggregation: peak load & events per feeder (24h)",
+            "collection": settings.telemetry_collection,
+            "kind": "aggregate",
+            "pipeline": [
+                {"$match": {"metadata.substation_id": substation_id, "timestamp": {"$gte": t_24h, "$lte": anchor_time}}},
+                {
+                    "$group": {
+                        "_id": "$metadata.feeder_id",
+                        "zone_type": {"$first": "$metadata.zone_type"},
+                        "samples": {"$sum": 1},
+                        "peak_power_kw": {"$max": "$active_power_kw"},
+                        "avg_power_kw": {"$avg": "$active_power_kw"},
+                        "peak_current_a": {"$max": "$current_a"},
+                        "trip_events": {"$sum": {"$cond": [{"$eq": ["$event_flag", "BREAKER_TRIP"]}, 1, 0]}},
+                    }
+                },
+                {"$sort": {"peak_power_kw": -1}},
+            ],
+        },
+        {
+            "id": "W4_feeder_risk_dist_agg",
+            "title": "Aggregation: risk distribution across feeders (24h)",
+            "collection": settings.risk_collection,
+            "kind": "aggregate",
+            "pipeline": [
+                {"$match": {"feeder_id": feeder_id, "window_end": {"$gte": t_24h, "$lte": anchor_time}}},
+                {
+                    "$group": {
+                        "_id": {"feeder_id": "$feeder_id", "risk_level": "$risk_level"},
+                        "snapshot_count": {"$sum": 1},
+                        "max_risk_score": {"$max": "$risk_score"},
+                        "avg_risk_score": {"$avg": "$risk_score"},
+                    }
+                },
+                {"$sort": {"max_risk_score": -1}},
+            ],
+        },
+        {
+            "id": "W5_critical_snapshots_2h",
+            "title": "CRITICAL risk_snapshots in last 2h sorted by risk_score",
+            "collection": settings.risk_collection,
+            "kind": "find",
+            "filter": {"risk_level": "CRITICAL", "window_end": {"$gte": t_2h, "$lte": anchor_time}},
+            "sort": {"risk_score": -1},
+        },
+        {
+            "id": "W6_critical_incidents_2h",
+            "title": "CRITICAL grid_incidents in last 2h sorted by risk_score",
+            "collection": settings.incidents_collection,
+            "kind": "find",
+            "filter": {"risk_level": "CRITICAL", "window_end": {"$gte": t_2h, "$lte": anchor_time}},
+            "sort": {"risk_score": -1},
+        },
+    ]
+
+
+def render_console_comparison_table(comparisons: list[dict[str, Any]]) -> str:
+    """Format a compact console before-vs-after explain('executionStats') table."""
+    lines = [
+        "=" * 106,
+        f" {'WORKLOAD':<28} {'BEFORE':<14} {'AFTER':<8} {'EXEC ms (B->A)':>16} {'DOCS (B->A)':>16} {'REDUCTION':>10}",
+        "-" * 106,
+    ]
+    for c in comparisons:
+        b, a = c["before"], c["after"]
+        lines.append(
+            f" {c['id']:<28} {b['scanType']:<14} {a['scanType']:<8} "
+            f"{b['executionTimeMillis']:6.1f} -> {a['executionTimeMillis']:<6.1f} "
+            f"{b['totalDocsExamined']:7,d} -> {a['totalDocsExamined']:<7,d} "
+            f"{c['docs_examined_reduction_pct']:8.1f}%"
+        )
+    lines.append("=" * 106)
+    return "\n".join(lines)
 
 
 def collect_db_and_collection_stats(

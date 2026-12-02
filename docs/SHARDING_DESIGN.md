@@ -63,7 +63,7 @@ flowchart LR
 
 ## 3. Complementary Time-Series Ingestion & Query Guardrails
 
-1. **Batch by `metaField`**: Both [src/ingest/telemetry_simulator.py](../src/ingest/telemetry_simulator.py) (`group_batch_by_metafield`) and [src/ingest/simulator.py](../src/ingest/simulator.py) (`BulkTelemetryLoader(group_by_meta=True)`) sort each `insert_many` / `bulk_write(..., ordered=False)` batch by `(metadata.substation_id, metadata.feeder_id, metadata.asset_id, timestamp)` so consecutive writes append into the same open Time Series bucket.
+1. **Batch by `metaField` with Canonical Field Order**: [src/ingest/simulator.py](../src/ingest/simulator.py) (`canonicalize_telemetry_doc`, `group_batch_by_metafield`, and `BulkTelemetryLoader(group_by_meta=True)`) enforces identical `metaField` key ordering and sorts each `insert_many` / `bulk_write(..., ordered=False)` batch by `(metadata.substation_id, metadata.feeder_id, metadata.asset_id, timestamp)` so consecutive writes append into the same open Time Series bucket.
 2. **Avoid `distinct()` on Time Series**: Dropdown/facet queries use `$group` over indexed `metaField` keys (`build_distinct_metadata_pipeline` / `fetch_distinct_metadata_values`) rather than `.distinct()`, which cannot leverage covered index plans on Time Series buckets.
 
 ---

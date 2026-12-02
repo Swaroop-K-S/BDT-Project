@@ -18,10 +18,11 @@ from src.db.connection import (
     close_mongo_client,
     execute_idempotent_replace_bulk,
     get_database,
+    get_oncall_contacts_collection,
     get_topology_collection,
 )
 from src.logging_utils import configure_logging, get_logger
-from src.models import AssetType, GeoPoint, GridAsset, ZoneType
+from src.models import AssetType, GeoPoint, GridAsset, OnCallContact, ZoneType
 
 logger = get_logger(__name__)
 
@@ -237,6 +238,134 @@ def seed_topology(
     return summary
 
 
+_TIER1_ENGINEER_NAMES: dict[ZoneType, str] = {
+    ZoneType.INDUSTRIAL: "Aarav Kulkarni",
+    ZoneType.COMMERCIAL: "Meera Deshmukh",
+    ZoneType.RESIDENTIAL: "Rohan Nair",
+}
+_TIER2_MANAGER_NAMES: dict[ZoneType, str] = {
+    ZoneType.INDUSTRIAL: "Vikram Rao",
+    ZoneType.COMMERCIAL: "Priya Menon",
+    ZoneType.RESIDENTIAL: "Ananya Iyer",
+}
+
+
+def generate_oncall_contacts(
+    assets: list[GridAsset],
+    settings: GridSettings | None = None,
+    as_of: datetime | None = None,
+) -> list[OnCallContact]:
+    """Generate Tier 1 (Field Engineer) and Tier 2 (Control Room Manager) on-call routing records."""
+    cfg = settings or get_settings()
+    now = (as_of or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    auth_ids = cfg.parsed_authorized_user_ids()
+    tier1_chat = cfg.telegram_tier1_chat_id
+    tier2_chat = cfg.telegram_tier2_chat_id
+    tier1_topic = cfg.ntfy_tier1_topic
+    tier2_topic = cfg.ntfy_tier2_topic
+    tier1_email = cfg.oncall_tier1_email
+    tier2_email = cfg.oncall_tier2_email
+
+    contacts: list[OnCallContact] = []
+    substations = sorted(
+        (a for a in assets if a.asset_type == AssetType.SUBSTATION),
+        key=lambda a: a.asset_id,
+    )
+    for sub in substations:
+        zone = sub.zone_type
+        contacts.append(
+            OnCallContact(
+                contact_id=f"ONCALL-T1-{sub.asset_id}",
+                substation_id=sub.asset_id,
+                zone_type=zone,
+                tier=1,
+                name=_TIER1_ENGINEER_NAMES.get(zone, f"{zone.value.title()} Field Engineer"),
+                role="Field Engineer",
+                ntfy_topic=tier1_topic,
+                email=tier1_email,
+                telegram_chat_id=tier1_chat,
+                authorized_user_ids=auth_ids,
+                active=True,
+                updated_at=now,
+            )
+        )
+        contacts.append(
+            OnCallContact(
+                contact_id=f"ONCALL-T2-{sub.asset_id}",
+                substation_id=sub.asset_id,
+                zone_type=zone,
+                tier=2,
+                name=_TIER2_MANAGER_NAMES.get(zone, f"{zone.value.title()} Control Room Manager"),
+                role="Control Room Manager",
+                ntfy_topic=tier2_topic,
+                email=tier2_email,
+                telegram_chat_id=tier2_chat,
+                authorized_user_ids=auth_ids,
+                active=True,
+                updated_at=now,
+            )
+        )
+
+    # Global Control Room fallback contacts (substation_id=None, zone_type=None)
+    contacts.append(
+        OnCallContact(
+            contact_id="ONCALL-T1-DEFAULT",
+            substation_id=None,
+            zone_type=None,
+            tier=1,
+            name="Grid Field Duty Desk",
+            role="Field Engineer",
+            ntfy_topic=tier1_topic,
+            email=tier1_email,
+            telegram_chat_id=tier1_chat,
+            authorized_user_ids=auth_ids,
+            active=True,
+            updated_at=now,
+        )
+    )
+    contacts.append(
+        OnCallContact(
+            contact_id="ONCALL-T2-DEFAULT",
+            substation_id=None,
+            zone_type=None,
+            tier=2,
+            name="Chief Grid Dispatcher",
+            role="Control Room Manager",
+            ntfy_topic=tier2_topic,
+            email=tier2_email,
+            telegram_chat_id=tier2_chat,
+            authorized_user_ids=auth_ids,
+            active=True,
+            updated_at=now,
+        )
+    )
+    return contacts
+
+
+def seed_oncall_contacts(
+    db: Database[dict[str, Any]],
+    contacts: list[OnCallContact],
+    settings: GridSettings | None = None,
+) -> dict[str, Any]:
+    """Idempotently upsert oncall_contacts documents via ReplaceOne(..., upsert=True)."""
+    cfg = settings or get_settings()
+    collection = get_oncall_contacts_collection(db=db, settings=cfg)
+    ops = [
+        ReplaceOne({"contact_id": c.contact_id}, c.to_mongo_doc(), upsert=True)
+        for c in contacts
+    ]
+    write_stats = execute_idempotent_replace_bulk(collection, ops)
+    summary = {
+        "collection": cfg.oncall_collection,
+        "total_contacts": len(contacts),
+        "tier1_count": sum(1 for c in contacts if c.tier == 1),
+        "tier2_count": sum(1 for c in contacts if c.tier == 2),
+        "write_stats": write_stats,
+    }
+    logger.info("Seeded on-call routing contacts", extra=summary)
+    return summary
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Seed realistic substations, 33kV/11kV feeders, and distribution transformers into MongoDB."
@@ -315,18 +444,27 @@ def main(argv: list[str] | None = None) -> int:
         if args.init_collections:
             output["collections"] = initialize_collections(db, settings)
         output["seed"] = seed_topology(db, assets, settings)
+        contacts = generate_oncall_contacts(assets, settings)
+        output["oncall_contacts"] = seed_oncall_contacts(db, contacts, settings)
 
         if args.verify_idempotency:
             count_before = get_topology_collection(db, settings).count_documents({})
             second = seed_topology(db, assets, settings)
             count_after = get_topology_collection(db, settings).count_documents({})
+            oncall_before = get_oncall_contacts_collection(db, settings).count_documents({})
+            second_oncall = seed_oncall_contacts(db, contacts, settings)
+            oncall_after = get_oncall_contacts_collection(db, settings).count_documents({})
             output["idempotency_check"] = {
                 "count_before": count_before,
                 "count_after": count_after,
                 "second_pass_upserted": second["write_stats"]["upserted"],
+                "oncall_before": oncall_before,
+                "oncall_after": oncall_after,
                 "passed": (
                     count_before == count_after
                     and second["write_stats"]["upserted"] == 0
+                    and oncall_before == oncall_after
+                    and second_oncall["write_stats"]["upserted"] == 0
                 ),
             }
 

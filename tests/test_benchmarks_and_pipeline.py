@@ -120,13 +120,15 @@ def test_before_after_index_benchmark_and_markdown_rendering(settings: GridSetti
                 "grid_telemetry": _FakeExplainCollection("grid_telemetry"),
                 "risk_snapshots": _FakeExplainCollection("risk_snapshots"),
                 "grid_incidents": _FakeExplainCollection("grid_incidents"),
+                "oncall_contacts": _FakeExplainCollection("oncall_contacts"),
+                "grid_control_state": _FakeExplainCollection("grid_control_state"),
             }
 
         def list_collection_names(self) -> list[str]:
             return list(self._colls.keys())
 
         def __getitem__(self, key: str) -> _FakeExplainCollection:
-            return self._colls[key]
+            return self._colls.setdefault(key, _FakeExplainCollection(key))
 
         def command(self, payload: dict[str, Any]) -> dict[str, Any]:
             explain_cmd = payload["explain"]

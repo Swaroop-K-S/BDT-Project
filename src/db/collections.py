@@ -180,6 +180,43 @@ def build_collection_specs(settings: GridSettings | None = None) -> dict[str, An
                         "keys": [("feeder_id", ASCENDING), ("status", ASCENDING)],
                         "unique": False,
                     },
+                    {
+                        "name": "idx_incidents_short_id",
+                        "keys": [("short_id", ASCENDING)],
+                        "unique": False,
+                    },
+                ],
+            },
+            cfg.oncall_collection: {
+                "type": "standard",
+                "options": {},
+                "indexes": [
+                    {
+                        "name": "uq_oncall_contact_id",
+                        "keys": [("contact_id", ASCENDING)],
+                        "unique": True,
+                    },
+                    {
+                        "name": "idx_oncall_substation_tier",
+                        "keys": [("substation_id", ASCENDING), ("tier", ASCENDING)],
+                        "unique": False,
+                    },
+                    {
+                        "name": "idx_oncall_zone_tier",
+                        "keys": [("zone_type", ASCENDING), ("tier", ASCENDING)],
+                        "unique": False,
+                    },
+                ],
+            },
+            cfg.control_state_collection: {
+                "type": "standard",
+                "options": {},
+                "indexes": [
+                    {
+                        "name": "uq_control_state_id",
+                        "keys": [("state_id", ASCENDING)],
+                        "unique": True,
+                    },
                 ],
             },
         },
@@ -263,6 +300,8 @@ def list_collections_and_indexes(
         cfg.telemetry_collection,
         cfg.risk_collection,
         cfg.incidents_collection,
+        cfg.oncall_collection,
+        cfg.control_state_collection,
     ]
 
     metadata_by_name: dict[str, dict[str, Any]] = {}

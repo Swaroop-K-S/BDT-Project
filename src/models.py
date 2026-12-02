@@ -33,7 +33,9 @@ class RiskTier(str, Enum):
 class IncidentStatus(str, Enum):
     OPEN = "OPEN"
     ACKNOWLEDGED = "ACKNOWLEDGED"
+    VERIFYING = "VERIFYING"
     RESOLVED = "RESOLVED"
+    ESCALATED = "ESCALATED"
 
 
 class IncidentSeverity(str, Enum):
@@ -242,6 +244,7 @@ class Incident(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     incident_id: str = Field(min_length=3, max_length=128)
+    short_id: str | None = Field(default=None, max_length=24)
     asset_id: str
     asset_name: str
     feeder_id: str
@@ -260,6 +263,17 @@ class Incident(BaseModel):
     updated_at: datetime
     resolved_at: datetime | None = None
     acknowledged_by: str | None = None
+    acknowledged_at: datetime | None = None
+    fix_applied_by: str | None = None
+    verifying_started_at: datetime | None = None
+    escalated_at: datetime | None = None
+    escalation_level: int = Field(default=1, ge=1, le=5)
+    escalation_reason: str | None = None
+    auto_verified: bool = False
+    consecutive_normal_windows: int = Field(default=0, ge=0)
+    verification_readings: list[dict[str, Any]] = Field(default_factory=list)
+    assigned_contact_id: str | None = None
+    telegram_message_refs: list[dict[str, Any]] = Field(default_factory=list)
 
     def to_mongo_doc(self) -> dict[str, Any]:
         doc = self.model_dump(mode="python")
@@ -267,6 +281,51 @@ class Incident(BaseModel):
         doc["status"] = self.status.value
         doc["risk_tier"] = self.risk_tier.value
         return doc
+
+
+class OnCallContact(BaseModel):
+    """On-call engineer or control-room manager contact stored in oncall_contacts."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    contact_id: str = Field(min_length=2, max_length=64)
+    substation_id: str | None = Field(default=None, max_length=64)
+    zone_type: ZoneType | None = None
+    tier: int = Field(ge=1, le=2, description="1 = Field Engineer, 2 = Control Room Manager.")
+    name: str = Field(min_length=2, max_length=128)
+    role: str = Field(min_length=2, max_length=128)
+    ntfy_topic: str = Field(default="grid-risk-field-t1", min_length=1, max_length=128)
+    email: str | None = Field(default=None, max_length=160)
+    telegram_chat_id: str = Field(default="100001", min_length=1, max_length=64)
+    authorized_user_ids: list[int] = Field(default_factory=list)
+    active: bool = True
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    def to_mongo_doc(self) -> dict[str, Any]:
+        doc = self.model_dump(mode="python")
+        if self.zone_type is not None:
+            doc["zone_type"] = self.zone_type.value
+        return doc
+
+
+class GridControlState(BaseModel):
+    """Live crisis control state stored in grid_control_state to drive scripts/run_realtime.py."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    state_id: str = Field(default="live_sim", min_length=2, max_length=64)
+    scenario_mode: str = Field(
+        default="normal",
+        pattern="^(normal|overload_fault|crew_repair)$",
+        description="Live simulation mode: normal, overload_fault, or crew_repair.",
+    )
+    target_feeder_id: str | None = None
+    target_substation_id: str | None = None
+    updated_by: str = "system"
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    def to_mongo_doc(self) -> dict[str, Any]:
+        return self.model_dump(mode="python")
 
 
 def _build_parser() -> argparse.ArgumentParser:

@@ -13,8 +13,9 @@ from scripts.setup_sharding import build_sharding_plan, main as sharding_main
 from src.config import GridSettings
 from src.db.collections import initialize_collections
 from src.db.connection import get_risk_snapshots_collection
-from src.ingest.simulator import BulkTelemetryLoader
-from src.ingest.telemetry_simulator import (
+from src.ingest.simulator import (
+    BulkTelemetryLoader,
+    canonicalize_telemetry_doc,
     generate_telemetry_readings,
     group_batch_by_metafield,
     ingest_telemetry_batches,
@@ -151,6 +152,29 @@ def test_metafield_batch_grouping_in_simulators() -> None:
         ("A", t1),
         ("B", t0),
         ("B", t1),
+    ]
+
+    # Verify canonicalize_telemetry_doc enforces consistent metaField & top-level key order
+    scrambled_1 = {
+        "voltage_pu": 1.0,
+        "metadata": {"zone_type": "industrial", "asset_id": "A", "substation_id": "SUB-1", "feeder_id": "F1"},
+        "current_a": 120.0,
+        "timestamp": t0,
+    }
+    scrambled_2 = {
+        "timestamp": t0,
+        "current_a": 120.0,
+        "metadata": {"feeder_id": "F1", "substation_id": "SUB-1", "asset_id": "A", "zone_type": "industrial"},
+        "voltage_pu": 1.0,
+    }
+    c1 = canonicalize_telemetry_doc(scrambled_1)
+    c2 = canonicalize_telemetry_doc(scrambled_2)
+    assert list(c1.keys()) == list(c2.keys()) == ["timestamp", "metadata", "current_a", "voltage_pu"]
+    assert list(c1["metadata"].keys()) == list(c2["metadata"].keys()) == [
+        "asset_id",
+        "feeder_id",
+        "substation_id",
+        "zone_type",
     ]
 
     captured_order: list[str] = []

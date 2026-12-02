@@ -20,8 +20,20 @@ if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
 from scripts.run_pipeline import run_end_to_end_pipeline
+from scripts.run_realtime import (
+    ensure_realtime_bootstrap,
+    get_control_state,
+    run_realtime_cycle,
+    set_control_state,
+)
 from scripts.seed_topology import generate_hierarchical_topology, seed_topology
-from src.alerts.incident_manager import acknowledge_incident
+from src.alerts.incident_manager import (
+    ACTIVE_INCIDENT_STATUSES,
+    acknowledge_incident,
+    escalate_incident,
+    mark_fix_applied,
+)
+from src.alerts.verifier import verify_active_incidents
 from src.config import GridSettings
 from src.db.collections import initialize_collections
 from src.db.connection import (
@@ -32,13 +44,15 @@ from src.db.connection import (
     get_telemetry_collection,
     get_topology_collection,
 )
-from src.ingest.telemetry_simulator import (
+from src.ingest.simulator import (
     FaultProfile,
     generate_telemetry_readings,
     ingest_telemetry_batches,
+    load_or_seed_topology,
+    run_simulation_ingest,
 )
 from src.logging_utils import configure_logging, get_logger
-from src.risk.pipeline import run_risk_pipeline
+from src.risk.risk_runner import run_risk_pipeline
 
 logger = get_logger(__name__)
 
@@ -209,7 +223,7 @@ def trigger_risk_pipeline_safe(
 
 
 def _normalize_risk_doc(doc: dict[str, Any], topo: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Normalize snapshots from either src/risk/pipeline.py or src/risk/aggregator.py safely."""
+    """Normalize snapshots from either windowed or standard risk runs safely."""
     t = topo or {}
     coords = (t.get("location") or {}).get("coordinates") or [None, None]
     ratings = doc.get("ratings") or {}
@@ -327,6 +341,11 @@ def _load_dashboard_frames(db: Any, settings: GridSettings, zone_type: str | Non
             inc_copy["recommended_action"] = (
                 "Inspect asset telemetry, verify relay logs, and prepare feeder load transfer."
             )
+        inc_copy["escalation_level"] = int(inc_copy.get("escalation_level", 1))
+        inc_copy["auto_verified"] = bool(inc_copy.get("auto_verified", False))
+        norm_cnt = int(inc_copy.get("consecutive_normal_windows", 0))
+        inc_copy["consecutive_normal_windows"] = norm_cnt
+        inc_copy["verification_progress"] = f"{norm_cnt}/{settings.verify_consecutive_windows}"
         normalized_incidents.append(inc_copy)
 
     return {
@@ -334,6 +353,73 @@ def _load_dashboard_frames(db: Any, settings: GridSettings, zone_type: str | Non
         "risk_df": pd.DataFrame(latest_rows),
         "incidents_df": pd.DataFrame(normalized_incidents),
     }
+
+
+def compute_kpis(risk_df: Any, incidents_df: Any) -> dict[str, Any]:
+    """Compute top-level control-room KPI metrics from filtered DataFrames."""
+    total_assets = int(len(risk_df))
+    if risk_df.empty:
+        return {
+            "total_assets": 0,
+            "active_critical": 0,
+            "active_high": 0,
+            "active_total_alerts": 0,
+            "peak_feeder_load_pct": 0.0,
+            "avg_oil_temp_c": None,
+            "mean_risk_score": 0.0,
+        }
+
+    critical_cnt = int((risk_df["risk_level"] == "CRITICAL").sum())
+    high_cnt = int((risk_df["risk_level"] == "HIGH").sum())
+    if not incidents_df.empty and "status" in incidents_df.columns:
+        active_inc = incidents_df[incidents_df["status"].isin(list(ACTIVE_INCIDENT_STATUSES))]
+        open_inc_cnt = int(len(active_inc))
+    else:
+        open_inc_cnt = critical_cnt + high_cnt
+
+    peak_load = float(risk_df["max_utilization_pct"].max())
+    oil_vals = risk_df["max_oil_temp_c"].dropna()
+    avg_oil = float(oil_vals.mean()) if not oil_vals.empty else None
+    mean_risk = float(risk_df["risk_score"].mean())
+
+    return {
+        "total_assets": total_assets,
+        "active_critical": critical_cnt,
+        "active_high": high_cnt,
+        "active_total_alerts": open_inc_cnt,
+        "peak_feeder_load_pct": round(peak_load, 1),
+        "avg_oil_temp_c": round(avg_oil, 1) if avg_oil is not None else None,
+        "mean_risk_score": round(mean_risk, 1),
+    }
+
+
+def build_feeder_rollup_df(risk_df: Any) -> Any:
+    """Aggregate asset risk snapshots to feeder level with worst risk_level, reasons, and actions."""
+    import pandas as pd
+
+    if risk_df.empty:
+        return pd.DataFrame()
+
+    rows: list[dict[str, Any]] = []
+    for feeder_id, grp in risk_df.groupby("feeder_id", sort=False):
+        ordered = grp.sort_values("risk_score", ascending=False)
+        worst = ordered.iloc[0]
+        rows.append(
+            {
+                "feeder_id": feeder_id,
+                "substation_id": worst["substation_id"],
+                "zone_type": worst["zone_type"],
+                "assets": len(grp),
+                "critical_assets": int((grp["risk_level"] == "CRITICAL").sum()),
+                "high_assets": int((grp["risk_level"] == "HIGH").sum()),
+                "risk_level": worst["risk_level"],
+                "max_risk_score": round(float(ordered["risk_score"].max()), 1),
+                "peak_load_pct": round(float(grp["max_utilization_pct"].max()), 1),
+                "triggered_reasons": worst["triggered_reasons"],
+                "recommended_action": worst["recommended_action"],
+            }
+        )
+    return pd.DataFrame(rows).sort_values("max_risk_score", ascending=False)
 
 
 def load_asset_telemetry_df(
@@ -403,8 +489,8 @@ def _render_cold_start_guide(cold_start: dict[str, Any], source_mode: str) -> No
    ```
 3. **Ingest telemetry & compute risk snapshots**:
    ```powershell
-   python -m scripts.benchmark_ingest --records 5000 --scenario evening_peak_heatwave
-   python -m scripts.run_risk_assessment --window-minutes 90 --verify-idempotency
+   python -m src.ingest.simulator --records 5000 --scenario evening_peak_heatwave
+   python -m scripts.run_pipeline --mode assess-only --window-minutes 90 --verify-idempotency
    ```
    *(Or run `python -m scripts.run_pipeline --verify-idempotency`, or switch Data Source to **In-Memory Demo** in the sidebar.)*
 """
@@ -458,6 +544,22 @@ def render_streamlit_app() -> None:
             index=0,
         )
         operator_name = st.text_input("Operator ID", value="shift-lead-01")
+        auto_refresh = st.toggle("Live Auto-Refresh", value=False)
+        refresh_interval_s = st.select_slider(
+            "Refresh Interval (s)",
+            options=[3, 5, 10, 15],
+            value=5,
+            disabled=not auto_refresh,
+        )
+
+    if auto_refresh:
+
+        @st.fragment(run_every=refresh_interval_s)
+        def _auto_refresh_tick() -> None:
+            st.caption(f"Live auto-refresh active every {refresh_interval_s}s.")
+            st.rerun()
+
+        _auto_refresh_tick()
 
     if source_mode == "Live MongoDB" and not live_reachable:
         st.error(
@@ -506,6 +608,41 @@ def render_streamlit_app() -> None:
                 st.success(outcome["message"])
             else:
                 st.error(outcome["message"])
+
+        with st.expander("Stress Simulation Trigger", expanded=False):
+            sim_scenario = st.selectbox("Scenario", options=["evening_peak_heatwave", "baseline"])
+            sim_records = st.number_input("Records to Ingest", min_value=570, max_value=25000, value=3420, step=570)
+            if st.button("Simulate Stress + Assess", disabled=not can_trigger, width="stretch"):
+                with st.spinner(f"Ingesting {int(sim_records):,} {sim_scenario} readings and scoring..."):
+                    try:
+                        assets = load_or_seed_topology(db, settings)
+                        run = run_simulation_ingest(
+                            db,
+                            settings,
+                            assets,
+                            records=int(sim_records),
+                            days=1.0,
+                            interval_sec=60,
+                            batch_size=1000,
+                            scenario=sim_scenario,
+                            validate_sample=100,
+                        )
+                        res = run_risk_pipeline(
+                            db,
+                            window_minutes=window_minutes,
+                            as_of="latest",
+                            rolling_window_minutes=15,
+                            mode="auto",
+                            settings=settings,
+                        )
+                        st.success(
+                            f"Ingested {run.stats.inserted:,} docs ({sim_scenario}) & scored "
+                            f"{res['snapshots_written']} assets "
+                            f"(CRITICAL={res['risk_level_counts'].get('CRITICAL', 0)}, "
+                            f"HIGH={res['risk_level_counts'].get('HIGH', 0)})."
+                        )
+                    except Exception as exc:
+                        st.error(f"Stress simulation failed: {type(exc).__name__}: {exc}")
 
     # Cold-start check
     cold_start = get_cold_start_status(db, settings)
@@ -564,30 +701,96 @@ def render_streamlit_app() -> None:
         st.warning("No assets match the selected filters. Adjust the sidebar filters to inspect data.")
         return
 
+    # Live Crisis Control Panel (writes to grid_control_state consumed by scripts/run_realtime.py)
+    ctrl_state = get_control_state(db, settings)
+    current_mode = str(ctrl_state.get("scenario_mode", "normal"))
+    feeder_choices = sorted(risk_df["feeder_id"].dropna().unique().tolist())
+    default_target = ctrl_state.get("target_feeder_id")
+    default_idx = feeder_choices.index(default_target) if default_target in feeder_choices else 0
+
+    with st.container(border=True):
+        st.subheader("Live Crisis Control Panel (Closed-Loop `grid_control_state`)")
+        cc_info, cc_fdr, cc_b1, cc_b2, cc_b3, cc_b4 = st.columns([1.4, 1.8, 1.3, 1.3, 1.2, 1.2])
+        mode_badge = (
+            "🔴 OVERLOAD FAULT"
+            if current_mode == "overload_fault"
+            else "🔧 CREW REPAIR"
+            if current_mode == "crew_repair"
+            else "🟢 NORMAL"
+        )
+        cc_info.markdown(f"**Stream Mode:**\n\n{mode_badge}")
+        target_feeder = cc_fdr.selectbox(
+            "Target Feeder",
+            options=feeder_choices or ["FDR11-RES-01-01-01"],
+            index=default_idx if feeder_choices else 0,
+            label_visibility="collapsed",
+        )
+        if cc_b1.button("🔥 Inject Feeder Overload", disabled=not can_trigger, width="stretch"):
+            set_control_state(
+                db,
+                scenario_mode="overload_fault",
+                target_feeder_id=target_feeder,
+                updated_by=operator_name,
+                settings=settings,
+            )
+            if source_mode == "In-Memory Demo":
+                demo_assets = ensure_realtime_bootstrap(db, settings)
+                run_realtime_cycle(db, demo_assets, settings=settings, window_minutes=1)
+            st.warning(f"Injected feeder overload on `{target_feeder}` (`grid_control_state` updated).")
+            st.rerun()
+
+        if cc_b2.button("🔧 Apply Load Mitigation", disabled=not can_trigger, width="stretch"):
+            set_control_state(
+                db,
+                scenario_mode="crew_repair",
+                target_feeder_id=target_feeder,
+                updated_by=operator_name,
+                settings=settings,
+            )
+            if source_mode == "In-Memory Demo":
+                demo_assets = ensure_realtime_bootstrap(db, settings)
+                run_realtime_cycle(db, demo_assets, settings=settings, window_minutes=1)
+            st.info("Applied load mitigation (`crew_repair`) — watch auto-verification confirm recovery.")
+            st.rerun()
+
+        if cc_b3.button("✅ Normal Baseline", disabled=not can_trigger, width="stretch"):
+            set_control_state(
+                db,
+                scenario_mode="normal",
+                target_feeder_id=None,
+                updated_by=operator_name,
+                settings=settings,
+            )
+            st.success("Reset `grid_control_state` to `normal`.")
+            st.rerun()
+
+        if cc_b4.button("🔎 Run Verifier", disabled=not can_trigger, width="stretch"):
+            vres = verify_active_incidents(db, settings=settings)
+            st.info(
+                f"Verified {vres['checked_active']} active incidents: "
+                f"auto-resolved={vres['auto_resolved_count']}, escalated={vres['escalated_count']}."
+            )
+            st.rerun()
+
     # KPI Cards
-    critical_cnt = int((filtered_risk["risk_level"] == "CRITICAL").sum())
-    high_cnt = int((filtered_risk["risk_level"] == "HIGH").sum())
-    open_inc_cnt = (
-        int(filtered_incidents["status"].isin(["OPEN", "ACKNOWLEDGED"]).sum())
-        if (not filtered_incidents.empty and "status" in filtered_incidents.columns)
-        else (critical_cnt + high_cnt)
-    )
-    peak_load_pct = float(filtered_risk["max_utilization_pct"].max())
-    oil_vals = filtered_risk["max_oil_temp_c"].dropna()
-    avg_oil_c = float(oil_vals.mean()) if not oil_vals.empty else None
-    avg_score = float(filtered_risk["risk_score"].mean())
+    kpis = compute_kpis(filtered_risk, filtered_incidents)
+    critical_cnt = kpis["active_critical"]
+    high_cnt = kpis["active_high"]
 
     c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Monitored Assets", f"{len(filtered_risk):,}")
+    c1.metric("Monitored Assets", f"{kpis['total_assets']:,}")
     c2.metric(
         "Active CRITICAL / HIGH",
-        f"{open_inc_cnt:,}",
+        f"{kpis['active_total_alerts']:,}",
         delta=f"{critical_cnt} CRIT / {high_cnt} HIGH",
         delta_color="inverse" if (critical_cnt + high_cnt) > 0 else "off",
     )
-    c3.metric("Peak Feeder Load %", f"{peak_load_pct:.1f}%")
-    c4.metric("Average Oil Temp", f"{avg_oil_c:.1f} °C" if avg_oil_c is not None else "n/a")
-    c5.metric("Fleet Mean Risk", f"{avg_score:.1f} / 100")
+    c3.metric("Peak Feeder Load %", f"{kpis['peak_feeder_load_pct']:.1f}%")
+    c4.metric(
+        "Average Oil Temp",
+        f"{kpis['avg_oil_temp_c']:.1f} °C" if kpis["avg_oil_temp_c"] is not None else "n/a",
+    )
+    c5.metric("Fleet Mean Risk", f"{kpis['mean_risk_score']:.1f} / 100")
 
     # Map & Regional/Zonal Risk Overview
     col_map, col_bar = st.columns([3, 2])
@@ -627,8 +830,8 @@ def render_streamlit_app() -> None:
         fig_bar.update_layout(margin=dict(l=0, r=0, t=10, b=0), height=350)
         st.plotly_chart(fig_bar, width="stretch")
 
-    # Asset Risk Leaderboard with Triggered Reasons & Recommended Action
-    st.subheader("Asset Risk Leaderboard & Operator Guidance")
+    # Feeder Rollup & Asset Risk Leaderboard with Triggered Reasons & Recommended Action
+    st.subheader("Feeder & Asset Risk Tables (Operator Guidance)")
     display_cols = [
         "asset_id",
         "asset_type",
@@ -644,7 +847,12 @@ def render_streamlit_app() -> None:
         "recommended_action",
     ]
     ordered_risk = filtered_risk.sort_values("risk_score", ascending=False)
-    st.dataframe(ordered_risk[display_cols], width="stretch", hide_index=True)
+    feeder_rollup = build_feeder_rollup_df(ordered_risk)
+    tab_assets, tab_feeders = st.tabs(["Asset Risk Leaderboard", "Feeder Risk Rollup"])
+    with tab_assets:
+        st.dataframe(ordered_risk[display_cols], width="stretch", hide_index=True)
+    with tab_feeders:
+        st.dataframe(feeder_rollup, width="stretch", hide_index=True)
 
     # Telemetry Drilldown: Load (kW) & Oil Temp (°C) vs Thresholds + Asset Guidance Card
     st.subheader("Asset Telemetry Drilldown (Load kW & Oil Temperature vs. Thresholds)")
@@ -761,42 +969,86 @@ def render_streamlit_app() -> None:
                 )
                 st.plotly_chart(fig_oil, width="stretch")
 
-    # Operational Incidents Queue with Triggered Reasons & Recommended Action
-    st.subheader("Operational Incidents (grid_incidents)")
+    # Active Incident Verification Tracker (OPEN -> ACKNOWLEDGED -> VERIFYING -> RESOLVED / ESCALATED)
+    st.subheader("Active Incident Verification Tracker (`OPEN → ACKNOWLEDGED → VERIFYING → RESOLVED / ESCALATED`)")
     if filtered_incidents.empty:
         st.success("No incidents matching current filters.")
     else:
+        status_series = filtered_incidents["status"] if "status" in filtered_incidents.columns else None
+        s1, s2, s3, s4, s5 = st.columns(5)
+        s1.metric("OPEN", int((status_series == "OPEN").sum()) if status_series is not None else 0)
+        s2.metric("ACKNOWLEDGED", int((status_series == "ACKNOWLEDGED").sum()) if status_series is not None else 0)
+        s3.metric("VERIFYING", int((status_series == "VERIFYING").sum()) if status_series is not None else 0)
+        s4.metric("ESCALATED (Tier 2)", int((status_series == "ESCALATED").sum()) if status_series is not None else 0)
+        auto_res = (
+            int(((status_series == "RESOLVED") & (filtered_incidents["auto_verified"] == True)).sum())  # noqa: E712
+            if status_series is not None and "auto_verified" in filtered_incidents.columns
+            else 0
+        )
+        s5.metric(
+            "RESOLVED",
+            int((status_series == "RESOLVED").sum()) if status_series is not None else 0,
+            delta=f"{auto_res} auto-verified",
+        )
+
         inc_cols = [
             c
             for c in [
                 "incident_id",
+                "short_id",
                 "asset_id",
                 "feeder_id",
                 "zone_type",
                 "risk_level",
-                "severity",
                 "status",
+                "escalation_level",
+                "verification_progress",
+                "auto_verified",
                 "risk_score",
+                "assigned_contact_id",
+                "acknowledged_by",
+                "fix_applied_by",
                 "triggered_reasons",
                 "recommended_action",
-                "acknowledged_by",
             ]
             if c in filtered_incidents.columns
         ]
         st.dataframe(filtered_incidents[inc_cols], width="stretch", hide_index=True)
 
-        open_ids = (
-            filtered_incidents.loc[filtered_incidents["status"] == "OPEN", "incident_id"].tolist()
+        active_ids = (
+            filtered_incidents.loc[
+                filtered_incidents["status"].isin(list(ACTIVE_INCIDENT_STATUSES)),
+                "incident_id",
+            ].tolist()
             if "status" in filtered_incidents.columns
             else []
         )
-        if open_ids:
-            ack_col1, ack_col2 = st.columns([3, 1])
-            chosen_inc = ack_col1.selectbox("Acknowledge OPEN Incident", options=open_ids)
-            if ack_col2.button("Acknowledge", type="primary", width="stretch"):
-                acknowledge_incident(db, chosen_inc, operator_name, settings)
-                st.success(f"Acknowledged `{chosen_inc}` as `{operator_name}`.")
-                st.rerun()
+        if active_ids:
+            act_sel, act_b1, act_b2, act_b3 = st.columns([3, 1.1, 1.3, 1.1])
+            chosen_inc = act_sel.selectbox("Select Active Incident", options=active_ids)
+            if act_b1.button("✅ Acknowledge", type="primary", width="stretch"):
+                ok = acknowledge_incident(db, chosen_inc, operator_name, settings)
+                if ok:
+                    st.success(f"Acknowledged `{chosen_inc}` as `{operator_name}`.")
+                    st.rerun()
+                else:
+                    st.info("Incident is already acknowledged or verifying.")
+            if act_b2.button("🔧 Mark Fix Applied", width="stretch"):
+                ok = mark_fix_applied(db, chosen_inc, operator_name, settings)
+                if ok:
+                    st.info(f"Marked `{chosen_inc}` as `VERIFYING` — waiting for normal telemetry.")
+                    st.rerun()
+            if act_b3.button("🚨 Escalate", width="stretch"):
+                ok = escalate_incident(
+                    db,
+                    chosen_inc,
+                    operator_name,
+                    reason="Escalated from Control Room dashboard",
+                    settings=settings,
+                )
+                if ok:
+                    st.warning(f"Escalated `{chosen_inc}` to Tier 2 Control Room Manager.")
+                    st.rerun()
 
 
 def _is_running_in_streamlit() -> bool:
@@ -844,10 +1096,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.check:
         db, meta = build_demo_database(fault_profile=args.fault_profile, settings=settings)
         frames = _load_dashboard_frames(db, settings, zone_type=None)
+        kpis = compute_kpis(frames["risk_df"], frames["incidents_df"])
+        feeder_rollup = build_feeder_rollup_df(frames["risk_df"])
         summary = {
             "status": "ok",
             "assets_loaded": len(frames["risk_df"]),
             "incidents_loaded": len(frames["incidents_df"]),
+            "feeder_rollup_rows": len(feeder_rollup),
+            "kpis": kpis,
             "pipeline": meta,
         }
         logger.info("Dashboard self-check succeeded", extra=summary)

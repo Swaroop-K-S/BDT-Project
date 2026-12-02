@@ -29,6 +29,8 @@ from pymongo.database import Database
 from pymongo.errors import ConnectionFailure, OperationFailure, PyMongoError
 
 from src.alerts.incident_manager import process_snapshot_event
+from src.alerts.notifiers import CompositeAlertDispatcher
+from src.alerts.telegram_bot import TelegramAlertDispatcher
 from src.config import GridSettings, get_settings
 from src.db.connection import (
     close_mongo_client,
@@ -69,25 +71,34 @@ class ChangeStreamUnsupportedError(RuntimeError):
     """Raised when Change Streams are invoked against a standalone MongoDB server."""
 
 
+INCIDENT_NOTIFY_STATUSES: tuple[str, ...] = ("OPEN", "ESCALATED", "RESOLVED")
+
+
 def build_change_stream_pipeline(
     *,
     collections: tuple[str, ...] | None = None,
     risk_levels: tuple[str, ...] = HIGH_RISK_LEVELS,
     operations: tuple[str, ...] = WATCHED_OPERATIONS,
+    include_incident_lifecycle: bool = False,
 ) -> list[dict[str, Any]]:
-    """Build the MongoDB Change Stream aggregation pipeline for HIGH/CRITICAL alerts.
+    """Build the MongoDB Change Stream aggregation pipeline for HIGH/CRITICAL & incident alerts.
 
     Includes ``replace`` alongside ``insert`` and ``update`` because ``$merge`` with
     ``whenMatched: "replace"`` emits ``replace`` events in MongoDB Change Streams.
-    Matches both ``fullDocument.risk_level`` (``src/risk/pipeline.py``) and
+    Matches both ``fullDocument.risk_level`` (windowed ``$setWindowFields`` runner) and
     ``fullDocument.risk_tier`` (``scripts/run_pipeline.py`` / ``src/risk/aggregator.py``).
+    When ``include_incident_lifecycle=True``, also captures ``RESOLVED`` / ``ESCALATED``
+    transitions on ``grid_incidents``.
     """
+    or_clauses: list[dict[str, Any]] = [
+        {"fullDocument.risk_level": {"$in": list(risk_levels)}},
+        {"fullDocument.risk_tier": {"$in": list(risk_levels)}},
+    ]
+    if include_incident_lifecycle:
+        or_clauses.append({"fullDocument.status": {"$in": list(INCIDENT_NOTIFY_STATUSES)}})
     match_stage: dict[str, Any] = {
         "operationType": {"$in": list(operations)},
-        "$or": [
-            {"fullDocument.risk_level": {"$in": list(risk_levels)}},
-            {"fullDocument.risk_tier": {"$in": list(risk_levels)}},
-        ],
+        "$or": or_clauses,
     }
     if collections:
         match_stage["ns.coll"] = {"$in": list(collections)}
@@ -100,20 +111,25 @@ def matches_alert_filter(
     collections: tuple[str, ...] | None = None,
     risk_levels: tuple[str, ...] = HIGH_RISK_LEVELS,
     operations: tuple[str, ...] = WATCHED_OPERATIONS,
+    include_incident_lifecycle: bool = False,
 ) -> bool:
     """Client-side defensive filter mirroring ``build_change_stream_pipeline``."""
     op = change.get("operationType")
     if op not in operations:
         return False
+    ns_coll = (change.get("ns") or {}).get("coll")
     if collections is not None:
-        ns_coll = (change.get("ns") or {}).get("coll")
         if ns_coll is not None and ns_coll not in collections:
             return False
     doc = change.get("fullDocument")
     if not isinstance(doc, dict):
         return False
     level = doc.get("risk_level") or doc.get("risk_tier")
-    return level in risk_levels
+    if level in risk_levels:
+        return True
+    if include_incident_lifecycle and doc.get("status") in INCIDENT_NOTIFY_STATUSES:
+        return True
+    return False
 
 
 class ResumeTokenStore:
@@ -235,6 +251,12 @@ class GridAlertWatcher:
         checkpoint_path: str | Path | None = None,
         alert_log_path: str | Path | None = "reports/alerts_stream.jsonl",
         route_incidents: bool = True,
+        dispatch_telegram: bool = True,
+        telegram_dry_run: bool | None = None,
+        telegram_dispatcher: TelegramAlertDispatcher | None = None,
+        dispatch_notifiers: bool = True,
+        notifier_dry_run: bool | None = None,
+        notifier_dispatcher: CompositeAlertDispatcher | None = None,
         backoff: WatcherBackoff | None = None,
         max_consecutive_errors: int = 10,
         max_await_time_ms: int = 1000,
@@ -250,6 +272,26 @@ class GridAlertWatcher:
         self.checkpoint = ResumeTokenStore(token_file)
         self.alert_log_path = Path(alert_log_path) if alert_log_path else None
         self.route_incidents = route_incidents
+        self.dispatch_telegram = dispatch_telegram
+        self.telegram_dispatcher = (
+            telegram_dispatcher
+            if telegram_dispatcher is not None
+            else (
+                TelegramAlertDispatcher(self.db, settings=self.settings, dry_run=telegram_dry_run)
+                if dispatch_telegram
+                else None
+            )
+        )
+        self.notifier_dispatcher = (
+            notifier_dispatcher
+            if notifier_dispatcher is not None
+            else (
+                CompositeAlertDispatcher(self.db, settings=self.settings, dry_run=notifier_dry_run)
+                if dispatch_notifiers
+                else None
+            )
+        )
+        self._dispatched_incident_states: set[tuple[str, str, int]] = set()
         self.backoff = backoff or WatcherBackoff()
         self.max_consecutive_errors = max(1, max_consecutive_errors)
         self.max_await_time_ms = max(100, max_await_time_ms)
@@ -280,7 +322,11 @@ class GridAlertWatcher:
 
     def _build_pipeline(self) -> list[dict[str, Any]]:
         colls = self.watched_collections if self.target == "both" else None
-        return build_change_stream_pipeline(collections=colls)
+        include_lifecycle = self.target in {"grid_incidents", "both"}
+        return build_change_stream_pipeline(
+            collections=colls,
+            include_incident_lifecycle=include_lifecycle,
+        )
 
     def _persist_alert_line(self, alert: dict[str, Any]) -> None:
         if self.alert_log_path is None:
@@ -300,7 +346,12 @@ class GridAlertWatcher:
         token = change.get("_id")
         source_coll = self._event_collection_name(change)
 
-        if not matches_alert_filter(change, collections=self.watched_collections):
+        include_lifecycle = source_coll == self.settings.incidents_collection
+        if not matches_alert_filter(
+            change,
+            collections=self.watched_collections,
+            include_incident_lifecycle=include_lifecycle,
+        ):
             self.stats.events_skipped += 1
             if isinstance(token, dict):
                 self.checkpoint.save(
@@ -333,6 +384,41 @@ class GridAlertWatcher:
                 alert["incident_id"] = outcome["incident_id"]
             if outcome.get("action") == "opened_or_updated":
                 self.stats.incidents_routed += 1
+
+        # Dispatch multi-channel (ntfy/Email/Console) + Telegram alerts on grid_incidents events
+        full_doc = change.get("fullDocument")
+        if (
+            source_coll == self.settings.incidents_collection
+            and isinstance(full_doc, dict)
+            and str(full_doc.get("status", "")) in INCIDENT_NOTIFY_STATUSES
+        ):
+            inc_id = str(full_doc.get("incident_id") or "")
+            inc_status = str(full_doc.get("status"))
+            esc_lvl = int(full_doc.get("escalation_level", 1))
+            dedup_key = (inc_id, inc_status, esc_lvl)
+            if inc_id and dedup_key not in self._dispatched_incident_states:
+                event_map = {
+                    "OPEN": "open",
+                    "ESCALATED": "escalated",
+                    "RESOLVED": "auto_resolved" if full_doc.get("auto_verified") else "resolved",
+                }
+                ev_name = event_map.get(inc_status, "open")
+                ev_reason = full_doc.get("escalation_reason") or full_doc.get("summary")
+                if self.notifier_dispatcher is not None:
+                    sent_multi = self.notifier_dispatcher.dispatch_incident_alert(
+                        full_doc,
+                        event_type=ev_name,
+                        reason=ev_reason,
+                    )
+                    alert["notifiers_dispatched"] = len(sent_multi)
+                if self.telegram_dispatcher is not None:
+                    sent = self.telegram_dispatcher.dispatch_incident_alert(
+                        full_doc,
+                        event_type=ev_name,
+                        reason=ev_reason,
+                    )
+                    alert["telegram_dispatched"] = len(sent)
+                self._dispatched_incident_states.add(dedup_key)
 
         logger.warning("Grid risk alert triggered", extra=alert)
         self._persist_alert_line(alert)
@@ -583,6 +669,26 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fall back to checkpointed polling if MongoDB is standalone (no replica set).",
     )
+    parser.add_argument(
+        "--no-telegram",
+        action="store_true",
+        help="Disable Telegram alert dispatching on grid_incidents events.",
+    )
+    parser.add_argument(
+        "--telegram-dry-run",
+        action="store_true",
+        help="Force Telegram dry-run console mode even if TELEGRAM_BOT_TOKEN is set.",
+    )
+    parser.add_argument(
+        "--no-ntfy",
+        action="store_true",
+        help="Disable ntfy / Email / Console multi-channel alerting on grid_incidents events.",
+    )
+    parser.add_argument(
+        "--notifier-dry-run",
+        action="store_true",
+        help="Force dry-run console mode for ntfy & Email notifiers.",
+    )
     parser.add_argument("--max-events", type=int, default=None, help="Stop after processing N alerts.")
     parser.add_argument("--max-seconds", type=float, default=None, help="Stop after running S seconds.")
     parser.add_argument("--db-name", type=str, default=None, help="Override MONGODB_DB.")
@@ -625,6 +731,10 @@ def main(argv: list[str] | None = None) -> int:
             checkpoint_path=ckpt_path,
             alert_log_path=args.alert_log_path or None,
             route_incidents=not args.no_incident_routing,
+            dispatch_telegram=not args.no_telegram,
+            telegram_dry_run=True if args.telegram_dry_run else None,
+            dispatch_notifiers=not args.no_ntfy,
+            notifier_dry_run=True if args.notifier_dry_run else None,
         )
         if args.reset_token:
             watcher.checkpoint.clear()

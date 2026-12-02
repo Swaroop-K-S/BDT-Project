@@ -9,7 +9,7 @@ from scripts.seed_topology import generate_hierarchical_topology, seed_topology
 from src.config import GridSettings
 from src.db.collections import initialize_collections
 from src.db.connection import get_risk_snapshots_collection
-from src.ingest.telemetry_simulator import generate_telemetry_readings, ingest_telemetry_batches
+from src.ingest.simulator import generate_telemetry_readings, ingest_telemetry_batches
 from src.models import RiskTier
 from src.risk.aggregator import build_risk_aggregation_pipeline, run_risk_aggregation
 from src.risk.scoring import evaluate_asset_risk

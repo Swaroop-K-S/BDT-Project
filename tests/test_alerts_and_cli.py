@@ -13,7 +13,7 @@ from src.alerts.incident_manager import acknowledge_incident, evaluate_incidents
 from src.config import GridSettings
 from src.db.collections import initialize_collections
 from src.db.connection import get_incidents_collection
-from src.ingest.telemetry_simulator import generate_telemetry_readings, ingest_telemetry_batches
+from src.ingest.simulator import generate_telemetry_readings, ingest_telemetry_batches
 from src.risk.aggregator import run_risk_aggregation
 
 
@@ -91,24 +91,23 @@ CLI_MODULES = [
     "src.db.connection",
     "src.db.collections",
     "src.db.indexes",
-    "src.ingest.telemetry_simulator",
     "src.ingest.simulator",
     "src.risk.scoring",
     "src.risk.pipeline_builder",
     "src.risk.risk_runner",
     "src.risk.cascading_risk",
     "src.risk.aggregator",
-    "src.risk.pipeline",
     "src.alerts.incident_manager",
+    "src.alerts.verifier",
+    "src.alerts.notifiers",
+    "src.alerts.action_api",
+    "src.alerts.telegram_bot",
     "src.alerts.watcher",
     "src.ui.dashboard",
-    "src.ui.app",
     "scripts.seed_topology",
     "scripts.setup_sharding",
     "scripts.run_pipeline",
-    "scripts.run_risk_assessment",
-    "scripts.benchmark_ingest",
-    "scripts.benchmark_queries",
+    "scripts.run_realtime",
     "scripts.benchmarks.benchmark_ingest_agg",
 ]
 
@@ -126,7 +125,7 @@ def test_all_modules_support_cli_help(module_name: str, capsys: pytest.CaptureFi
 def test_dry_run_and_inspect_clis(capsys: pytest.CaptureFixture[str]) -> None:
     from scripts import seed_topology as seed_cli
     from src.db import collections as coll_cli
-    from src.ingest import telemetry_simulator
+    from src.ingest import simulator
     from src.risk import aggregator, scoring
     from src.ui import dashboard
 
@@ -134,7 +133,7 @@ def test_dry_run_and_inspect_clis(capsys: pytest.CaptureFixture[str]) -> None:
     assert coll_cli.main(["--init", "--list-indexes", "--in-memory"]) == 0
     assert seed_cli.main(["--dry-run"]) == 0
     assert seed_cli.main(["--init-collections", "--verify-idempotency", "--in-memory"]) == 0
-    assert telemetry_simulator.main(["--dry-run", "--duration-minutes", "5", "--interval-seconds", "60"]) == 0
+    assert simulator.main(["--dry-run", "--records", "285", "--interval-sec", "60"]) == 0
     assert scoring.main(["--max-util", "105", "--max-temp", "98"]) == 0
     assert aggregator.main(["--print-pipeline", "--window-minutes", "15"]) == 0
     assert dashboard.main(["--check"]) == 0
