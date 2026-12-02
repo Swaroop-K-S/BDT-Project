@@ -813,6 +813,7 @@ class BulkTelemetryLoader:
         dead_letter_path: str | Path | None = None,
         max_consecutive_failed_batches: int = 3,
         progress_every_batches: int = 20,
+        group_by_meta: bool = True,
         sleep: Callable[[float], None] = time.sleep,
         rng: random.Random | None = None,
     ) -> None:
@@ -826,6 +827,7 @@ class BulkTelemetryLoader:
         self.dead_letter_path = Path(dead_letter_path) if dead_letter_path else None
         self.max_consecutive_failed_batches = max_consecutive_failed_batches
         self.progress_every_batches = max(1, progress_every_batches)
+        self.group_by_meta = group_by_meta
         self.stats = IngestStats()
         self._sleep = sleep
         self._rng = rng or random.Random()
@@ -863,7 +865,18 @@ class BulkTelemetryLoader:
     def write_batch(self, docs: list[dict[str, Any]]) -> tuple[int, int]:
         """Write one batch; returns (inserted, failed). Never raises for write failures."""
         stats = self.stats
-        pending = list(docs)
+        if self.group_by_meta and len(docs) > 1:
+            pending = sorted(
+                docs,
+                key=lambda d: (
+                    str((d.get("metadata") or {}).get("substation_id", "")),
+                    str((d.get("metadata") or {}).get("feeder_id", "")),
+                    str((d.get("metadata") or {}).get("asset_id", "")),
+                    d.get("timestamp", ""),
+                ),
+            )
+        else:
+            pending = list(docs)
         inserted = failed = 0
         attempt = 0
 

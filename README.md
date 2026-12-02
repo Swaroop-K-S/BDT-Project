@@ -87,15 +87,18 @@ flowchart LR
 ## Repository Structure
 
 ```text
+├── .github/workflows/ci.yml         # GitHub Actions CI (pytest on Python 3.11 & 3.12)
 ├── docker-compose.yml               # Local MongoDB 7.0 single-node replica set (rs0)
 ├── .env.example                     # Configuration template (no hardcoded credentials)
 ├── docs/
-│   └── DEMO_WALKTHROUGH.md          # 5-minute live presentation script
+│   ├── DEMO_WALKTHROUGH.md          # 5-minute live presentation script
+│   └── SHARDING_DESIGN.md           # MongoDB 8.0+ metaField sharding architecture
 ├── reports/
 │   ├── benchmark_report.md          # Scale-tier (10k/100k/500k) & before/after index report
 │   └── benchmark_results.md         # 6-workload query/aggregation explain() comparison
 ├── scripts/
 │   ├── seed_topology.py             # Deterministic multi-zone topology seeder
+│   ├── setup_sharding.py            # MongoDB 8.0+ metaField sharding planner & setup CLI
 │   ├── run_pipeline.py              # End-to-end orchestrator (init -> seed -> ingest -> agg -> incidents)
 │   ├── run_risk_assessment.py       # $setWindowFields + $lookup + $merge CLI runner
 │   ├── benchmark_ingest.py          # High-volume ingest + collStats benchmark
@@ -107,11 +110,11 @@ flowchart LR
 │   ├── models.py                    # Pydantic v2 domain schemas
 │   ├── logging_utils.py             # Structured JSON/text logging
 │   ├── db/                          # connection.py, collections.py, indexes.py
-│   ├── ingest/                      # telemetry_simulator.py, simulator.py, topology_loader.py
-│   ├── risk/                        # scoring.py, aggregator.py, pipeline.py
+│   ├── ingest/                      # telemetry_simulator.py, simulator.py (metaField-grouped batches)
+│   ├── risk/                        # scoring.py, pipeline_builder.py, risk_runner.py, cascading_risk.py, aggregator.py, pipeline.py
 │   ├── alerts/                      # incident_manager.py, watcher.py (Change Streams)
 │   └── ui/                          # dashboard.py (primary Control Room), app.py (alternate view)
-└── tests/                           # 70 unit & integration tests (pytest)
+└── tests/                           # Automated unit & integration tests (pytest)
 ```
 
 ---
@@ -168,8 +171,14 @@ python -m src.ingest.simulator --records 50000 --days 7 --interval-sec 60 --batc
 # Ad-hoc multi-factor risk evaluation from CLI metrics
 python -m src.risk.scoring --avg-util 82 --max-util 104 --voltage-dev 0.065 --freq-dev 0.12 --max-temp 98 --thermal-limit 95 --trips 1 --criticality 1.3
 
-# Run native MongoDB $group + $lookup + $merge risk aggregation (pass --print-pipeline to inspect JSON)
-python -m src.risk.aggregator --window-minutes 30 --mode auto
+# Run native MongoDB $group + $lookup + $merge risk aggregation (plus optional upstream cascading propagation)
+python -m src.risk.aggregator --window-minutes 30 --mode auto --include-cascading
+
+# Propagate downstream transformer/feeder stress to parent feeders & substations directly
+python -m src.risk.cascading_risk --dry-run
+
+# Inspect MongoDB 8.0+ metaField sharding plan (see docs/SHARDING_DESIGN.md)
+python -m scripts.setup_sharding --strategy compound_meta --dry-run
 
 # Run $setWindowFields rolling-trend risk assessment + idempotency verification
 python -m scripts.run_risk_assessment --window-minutes 90 --rolling-minutes 15 --as-of latest --top 10 --verify-idempotency

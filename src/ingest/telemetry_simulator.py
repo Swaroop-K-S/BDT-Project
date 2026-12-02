@@ -157,11 +157,33 @@ def generate_telemetry_readings(
             )
 
 
+def _meta_batch_sort_key(doc: dict[str, Any]) -> tuple[str, str, str, Any]:
+    """Order Time Series documents by metaField first, then timestamp, for bucket locality."""
+    meta = doc.get("metadata") or {}
+    return (
+        str(meta.get("substation_id", "")),
+        str(meta.get("feeder_id", "")),
+        str(meta.get("asset_id", "")),
+        doc.get("timestamp", ""),
+    )
+
+
+def group_batch_by_metafield(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group documents sharing identical Time Series ``metaField`` values consecutively.
+
+    MongoDB Time Series collections pack measurements with the same ``metaField`` into
+    compressed column-oriented buckets. Grouping each ``insert_many(..., ordered=False)``
+    batch by ``metaField`` minimizes concurrent open buckets and improves compression.
+    """
+    return sorted(docs, key=_meta_batch_sort_key)
+
+
 def ingest_telemetry_batches(
     db: Database[dict[str, Any]],
     readings: Iterator[TelemetryReading],
     batch_size: int = 1000,
     settings: GridSettings | None = None,
+    group_by_meta: bool = True,
 ) -> dict[str, Any]:
     """Bulk-insert telemetry readings into MongoDB grid_telemetry Time Series collection."""
     if batch_size < 1:
@@ -178,13 +200,15 @@ def ingest_telemetry_batches(
     for reading in readings:
         batch.append(reading.to_mongo_doc())
         if len(batch) >= batch_size:
-            res = collection.insert_many(batch, ordered=False)
+            payload = group_batch_by_metafield(batch) if group_by_meta else batch
+            res = collection.insert_many(payload, ordered=False)
             inserted += len(res.inserted_ids)
             batches_written += 1
             batch.clear()
 
     if batch:
-        res = collection.insert_many(batch, ordered=False)
+        payload = group_batch_by_metafield(batch) if group_by_meta else batch
+        res = collection.insert_many(payload, ordered=False)
         inserted += len(res.inserted_ids)
         batches_written += 1
 
@@ -194,6 +218,7 @@ def ingest_telemetry_batches(
         "inserted_docs": inserted,
         "batches": batches_written,
         "batch_size": batch_size,
+        "grouped_by_metafield": group_by_meta,
         "elapsed_seconds": round(elapsed_s, 4),
         "docs_per_second": round(inserted / elapsed_s, 1),
     }
