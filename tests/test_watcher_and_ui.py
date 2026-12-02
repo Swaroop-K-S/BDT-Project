@@ -11,12 +11,14 @@ import pytest
 from bson import Binary
 from pymongo.errors import AutoReconnect, OperationFailure
 
+from src.alerts.incident_manager import acknowledge_incident, process_snapshot_event
 from src.alerts.watcher import (
     ChangeStreamUnsupportedError,
     GridAlertWatcher,
     ResumeTokenStore,
     WatcherBackoff,
     build_change_stream_pipeline,
+    matches_alert_filter,
 )
 from src.config import GridSettings
 from src.db.connection import get_incidents_collection
@@ -30,7 +32,11 @@ from src.ui.app import (
 
 
 class _FakeChangeStream:
-    def __init__(self, events: list[dict[str, Any] | Exception], resume_token: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        events: list[dict[str, Any] | Exception],
+        resume_token: dict[str, Any] | None = None,
+    ) -> None:
         self._events = list(events)
         self.resume_token = resume_token
 
@@ -50,7 +56,7 @@ class _FakeChangeStream:
         return nxt
 
 
-class _FakeWatchableCollection:
+class _FakeWatchable:
     def __init__(self, streams: list[Any]) -> None:
         self._streams = list(streams)
         self.watch_calls: list[dict[str, Any]] = []
@@ -63,10 +69,18 @@ class _FakeWatchableCollection:
         return nxt
 
 
-def _sample_change(asset_id: str, level: str = "CRITICAL", token_hex: str = "aa11") -> dict[str, Any]:
+def _sample_change(
+    asset_id: str,
+    level: str = "CRITICAL",
+    token_hex: str = "82674899AB0001",
+    *,
+    op: str = "replace",
+    coll: str = "risk_snapshots",
+) -> dict[str, Any]:
     return {
-        "_id": {"_data": Binary(bytes.fromhex(token_hex))},
-        "operationType": "replace",
+        "_id": {"_data": token_hex},
+        "ns": {"db": "grid_risk_engine", "coll": coll},
+        "operationType": op,
         "fullDocument": {
             "asset_id": asset_id,
             "asset_name": f"Transformer {asset_id}",
@@ -75,7 +89,7 @@ def _sample_change(asset_id: str, level: str = "CRITICAL", token_hex: str = "aa1
             "substation_id": "SUB-RES-01",
             "zone_type": "residential",
             "risk_level": level,
-            "risk_score": 92.4 if level == "CRITICAL" else 71.0,
+            "risk_score": 92.4 if level == "CRITICAL" else (71.0 if level == "HIGH" else 22.0),
             "dominant_driver": "breaker_trip",
             "triggered_reasons": ["Breaker trip detected (2 trips)"],
             "recommended_action": "Dispatch field crew for fault patrol.",
@@ -85,23 +99,40 @@ def _sample_change(asset_id: str, level: str = "CRITICAL", token_hex: str = "aa1
     }
 
 
-def test_change_stream_pipeline_filters_operations_and_risk_levels() -> None:
-    pipeline = build_change_stream_pipeline()
-    match = pipeline[0]["$match"]
-    assert set(match["operationType"]["$in"]) >= {"insert", "update", "replace"}
-    assert set(match["fullDocument.risk_level"]["$in"]) == {"HIGH", "CRITICAL"}
+def test_change_stream_pipeline_and_client_filter_rules() -> None:
+    single = build_change_stream_pipeline()
+    match_single = single[0]["$match"]
+    assert set(match_single["operationType"]["$in"]) == {"insert", "update", "replace"}
+    or_branches = match_single["$or"]
+    assert {"fullDocument.risk_level": {"$in": ["HIGH", "CRITICAL"]}} in or_branches
+    assert {"fullDocument.risk_tier": {"$in": ["HIGH", "CRITICAL"]}} in or_branches
+
+    both = build_change_stream_pipeline(collections=("risk_snapshots", "grid_incidents"))
+    assert both[0]["$match"]["ns.coll"] == {"$in": ["risk_snapshots", "grid_incidents"]}
+
+    # Verify positive & negative event filtering
+    assert matches_alert_filter(_sample_change("TX-1", "CRITICAL", op="insert")) is True
+    assert matches_alert_filter(_sample_change("TX-1", "HIGH", op="update")) is True
+    assert matches_alert_filter(_sample_change("TX-1", "NORMAL", op="insert")) is False
+    assert matches_alert_filter(_sample_change("TX-1", "WATCH", op="update")) is False
+    assert matches_alert_filter(_sample_change("TX-1", "CRITICAL", op="delete")) is False
+    assert (
+        matches_alert_filter(
+            _sample_change("TX-1", "CRITICAL", coll="other_coll"),
+            collections=("risk_snapshots",),
+        )
+        is False
+    )
 
 
-def test_resume_token_store_roundtrip_with_bson_binary(tmp_path: Path) -> None:
-    store = ResumeTokenStore(tmp_path / "resume.json")
+def test_resume_token_store_roundtrip_and_reset(tmp_path: Path) -> None:
+    store = ResumeTokenStore(tmp_path / ".data" / "change_stream_token.json")
     assert store.load() is None
 
-    # Modern MongoDB hex-string resume token
     hex_token = {"_data": "82674899AB000000012B022C0100296E5A1004"}
     store.save(hex_token, metadata={"collection": "risk_snapshots"})
     assert store.load() == hex_token
 
-    # Legacy BSON Binary resume token (decodes to equivalent bytes via json_util)
     bin_token = {"_data": Binary(b"\x82\x01\x02\xff")}
     store.save(bin_token, metadata={"collection": "risk_snapshots"})
     loaded = store.load()
@@ -111,20 +142,21 @@ def test_resume_token_store_roundtrip_with_bson_binary(tmp_path: Path) -> None:
     assert store.load() is None
 
 
-def test_watcher_resumes_handles_backoff_and_syncs_incidents(
+def test_watcher_resumes_across_restart_and_routes_through_incident_manager(
     mock_db: Any, settings: GridSettings, tmp_path: Path
 ) -> None:
-    event_1 = _sample_change("TX-RES-01-0101-01", "CRITICAL", "0102")
-    event_2 = _sample_change("TX-RES-01-0101-02", "HIGH", "0304")
-    fake_coll = _FakeWatchableCollection(
+    event_low = _sample_change("TX-RES-01-0101-99", "NORMAL", "tok-00", op="insert")
+    event_1 = _sample_change("TX-RES-01-0101-01", "CRITICAL", "tok-01", op="insert")
+    event_2 = _sample_change("TX-RES-01-0101-02", "HIGH", "tok-02", op="update")
+    fake_watchable = _FakeWatchable(
         [
-            _FakeChangeStream([event_1, AutoReconnect("transient drop")]),
+            _FakeChangeStream([event_low, event_1, AutoReconnect("transient drop")]),
             _FakeChangeStream([event_2]),
         ]
     )
     sleeps: list[float] = []
     alerts: list[dict[str, Any]] = []
-    ckpt = tmp_path / "ckpt.json"
+    ckpt = tmp_path / "change_stream_token.json"
     alert_log = tmp_path / "alerts.jsonl"
 
     watcher = GridAlertWatcher(
@@ -136,66 +168,120 @@ def test_watcher_resumes_handles_backoff_and_syncs_incidents(
         sleep=sleeps.append,
         on_alert=alerts.append,
     )
-    watcher._get_watched_collection = lambda: fake_coll  # type: ignore[method-assign]
+    watcher._get_watch_target = lambda: fake_watchable  # type: ignore[method-assign]
 
     stats = watcher.watch(max_events=2)
     assert stats.events_processed == 2
+    assert stats.events_skipped == 1  # NORMAL event filtered out
     assert stats.critical_alerts == 1
     assert stats.high_alerts == 1
+    assert stats.incidents_routed == 2
     assert stats.reconnects == 1
     assert len(sleeps) == 1
-    assert len(alerts) == 2
 
-    # Second watch() call must pass the saved resume token from event_1
-    assert "resume_after" not in fake_coll.watch_calls[0]["kwargs"]
-    assert bytes(fake_coll.watch_calls[1]["kwargs"]["resume_after"]["_data"]) == bytes(
-        event_1["_id"]["_data"]
-    )
-    # Final checkpoint should be event_2's token
-    saved_final = ResumeTokenStore(ckpt).load()
-    assert saved_final is not None and bytes(saved_final["_data"]) == bytes(event_2["_id"]["_data"])
-    # Both alerts persisted to JSONL and synced into grid_incidents
+    # Second watch() call must resume strictly after event_1's token
+    assert "resume_after" not in fake_watchable.watch_calls[0]["kwargs"]
+    assert fake_watchable.watch_calls[1]["kwargs"]["resume_after"] == event_1["_id"]
+    assert ResumeTokenStore(ckpt).load() == event_2["_id"]
+
+    # Alerts persisted and routed through incident_manager into grid_incidents
     assert len(alert_log.read_text(encoding="utf-8").strip().splitlines()) == 2
-    assert get_incidents_collection(mock_db, settings).count_documents({}) == 2
+    inc_coll = get_incidents_collection(mock_db, settings)
+    assert inc_coll.count_documents({}) == 2
+
+    # Acknowledge one incident and simulate a restart + re-delivered update:
+    # must stay ACKNOWLEDGED with zero duplicate incidents!
+    inc_1 = inc_coll.find_one({"asset_id": "TX-RES-01-0101-01"}, {"_id": 0})
+    assert inc_1 is not None
+    assert acknowledge_incident(mock_db, inc_1["incident_id"], "operator-bob", settings) is True
+
+    restarted_watchable = _FakeWatchable([_FakeChangeStream([event_1])])
+    watcher_restarted = GridAlertWatcher(
+        mock_db,
+        settings=settings,
+        checkpoint_path=ckpt,
+        alert_log_path=None,
+    )
+    watcher_restarted._get_watch_target = lambda: restarted_watchable  # type: ignore[method-assign]
+    watcher_restarted.watch(max_events=1)
+
+    # Restarted watcher loaded tok-02 from checkpoint
+    assert restarted_watchable.watch_calls[0]["kwargs"]["resume_after"] == event_2["_id"]
+    # Incident count unchanged and ACKNOWLEDGED preserved by incident_manager
+    assert inc_coll.count_documents({}) == 2
+    reloaded = inc_coll.find_one({"incident_id": inc_1["incident_id"]}, {"_id": 0})
+    assert reloaded is not None and reloaded["status"] == "ACKNOWLEDGED"
+    assert reloaded["acknowledged_by"] == "operator-bob"
 
 
-def test_watcher_resets_expired_token_and_raises_on_standalone(
+def test_watcher_both_collections_expired_token_and_standalone_handling(
     mock_db: Any, settings: GridSettings, tmp_path: Path
 ) -> None:
     ckpt = tmp_path / "stale.json"
     ResumeTokenStore(ckpt).save({"_data": "stale-token"})
 
-    event = _sample_change("TX-RES-01-0101-03", "CRITICAL", "0506")
-    fake_coll = _FakeWatchableCollection(
+    inc_event = _sample_change("TX-RES-01-0101-03", "CRITICAL", "tok-03", coll="grid_incidents")
+    fake_db_watchable = _FakeWatchable(
         [
             OperationFailure("ChangeStreamHistoryLost", code=286),
-            _FakeChangeStream([event]),
+            _FakeChangeStream([inc_event]),
         ]
     )
     watcher = GridAlertWatcher(
         mock_db,
         settings=settings,
+        target="both",
         checkpoint_path=ckpt,
         alert_log_path=None,
         sleep=lambda _: None,
     )
-    watcher._get_watched_collection = lambda: fake_coll  # type: ignore[method-assign]
+    watcher._get_watch_target = lambda: fake_db_watchable  # type: ignore[method-assign]
     stats = watcher.watch(max_events=1)
     assert stats.stale_token_resets == 1
     assert stats.events_processed == 1
-    assert "resume_after" not in fake_coll.watch_calls[1]["kwargs"]
+    assert stats.incidents_routed == 0  # grid_incidents events do not loop back into incident_manager
+    assert "resume_after" not in fake_db_watchable.watch_calls[1]["kwargs"]
+    assert fake_db_watchable.watch_calls[0]["pipeline"][0]["$match"]["ns.coll"] == {
+        "$in": ["risk_snapshots", "grid_incidents"]
+    }
 
     # Standalone MongoDB error (code 40573) raises clear diagnostic without poll_fallback
-    standalone_coll = _FakeWatchableCollection([OperationFailure("not a replica set", code=40573)])
+    standalone = _FakeWatchable([OperationFailure("not a replica set", code=40573)])
     watcher2 = GridAlertWatcher(
         mock_db,
         settings=settings,
         checkpoint_path=tmp_path / "s2.json",
         alert_log_path=None,
     )
-    watcher2._get_watched_collection = lambda: standalone_coll  # type: ignore[method-assign]
+    watcher2._get_watch_target = lambda: standalone  # type: ignore[method-assign]
     with pytest.raises(ChangeStreamUnsupportedError):
         watcher2.watch(max_events=1, poll_fallback=False)
+
+
+def test_watcher_clean_shutdown_and_incident_manager_event_routing(
+    mock_db: Any, settings: GridSettings, tmp_path: Path
+) -> None:
+    # Verify process_snapshot_event handles HIGH -> NORMAL auto-resolve cleanly
+    high_snap = _sample_change("TX-RES-01-0101-05", "HIGH")["fullDocument"]
+    out_open = process_snapshot_event(mock_db, high_snap, settings=settings)
+    assert out_open["action"] == "opened_or_updated"
+    assert get_incidents_collection(mock_db, settings).count_documents({"status": "OPEN"}) == 1
+
+    normal_snap = dict(high_snap, risk_level="NORMAL", risk_score=18.0)
+    out_resolved = process_snapshot_event(mock_db, normal_snap, settings=settings)
+    assert out_resolved["action"] == "resolved"
+    assert get_incidents_collection(mock_db, settings).count_documents({"status": "RESOLVED"}) == 1
+
+    # Verify request_stop() exits watch loop cleanly without raising
+    watcher = GridAlertWatcher(
+        mock_db,
+        settings=settings,
+        checkpoint_path=tmp_path / "stop.json",
+        alert_log_path=None,
+    )
+    watcher.request_stop()
+    stats = watcher.watch(max_events=5)
+    assert stats.events_processed == 0
 
 
 def test_ui_data_helpers_and_cli_check(
@@ -220,10 +306,50 @@ def test_ui_data_helpers_and_cli_check(
     assert not ts_df.empty
     assert "active_power_kw" in ts_df.columns
 
-    # Verify CLI --check path builds demo data, KPIs, and rollup cleanly
     assert ui_app.main(["--check"]) == 0
     out = capsys.readouterr().out
     payload = json.loads(out[out.index("{\n") :])
     assert payload["status"] == "ok"
     assert payload["kpis"]["total_assets"] == 57
     assert payload["feeder_rollup_rows"] > 0
+
+
+def test_dashboard_cold_start_uri_guard_and_pipeline_trigger(
+    mock_db: Any, settings: GridSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.ui import dashboard
+
+    # 1. Cold-start empty DB must not crash and should report setup flags cleanly
+    cold = dashboard.get_cold_start_status(mock_db, settings)
+    assert cold["is_cold_start"] is True
+    assert cold["needs_topology"] is True
+    assert cold["needs_telemetry"] is True
+    empty_frames = dashboard._load_dashboard_frames(mock_db, settings)
+    assert empty_frames["risk_df"].empty
+    assert empty_frames["incidents_df"].empty
+
+    # 2. MONGODB_URI guard
+    assert dashboard.is_mongodb_uri_configured(settings) is False
+    monkeypatch.setenv("MONGODB_URI", "mongodb://localhost:27017/?replicaSet=rs0")
+    cfg_with_uri = GridSettings(_env_file=None)
+    assert dashboard.is_mongodb_uri_configured(cfg_with_uri) is True
+
+    # 3. Safe pipeline trigger populates cold-start DB without crashing
+    outcome = dashboard.trigger_risk_pipeline_safe(
+        mock_db, settings, window_minutes=30, fault_profile="mixed_stress"
+    )
+    assert outcome["ok"] is True
+    assert outcome["mode"] == "full_seed_and_assess"
+
+    after = dashboard.get_cold_start_status(mock_db, settings)
+    assert after["is_cold_start"] is False
+    frames = dashboard._load_dashboard_frames(mock_db, settings)
+    assert len(frames["risk_df"]) == 57
+    assert "triggered_reasons" in frames["risk_df"].columns
+    assert "recommended_action" in frames["risk_df"].columns
+
+    # 4. Telemetry loader normalizes load_kw cleanly across legacy & simulator docs
+    sample_asset = frames["risk_df"].iloc[0]["asset_id"]
+    tdf = dashboard.load_asset_telemetry_df(mock_db, settings, sample_asset)
+    assert not tdf.empty
+    assert "load_kw" in tdf.columns and "oil_temp_c" in tdf.columns

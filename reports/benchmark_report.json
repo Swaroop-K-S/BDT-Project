@@ -1,0 +1,755 @@
+{
+  "generated_at": "2026-11-30T10:10:26.643029+00:00",
+  "backend": "mongodb",
+  "database": "grid_risk_engine_bench",
+  "total_assets": 57,
+  "total_telemetry_docs": 500000,
+  "window_start": "2026-11-24T07:57:00+00:00",
+  "window_end": "2026-11-30T10:09:00+00:00",
+  "generation_seconds": 0.0616,
+  "generation_docs_per_second": 55554.7,
+  "ingestion_by_batch_size": [
+    {
+      "batch_size": 250,
+      "inserted_docs": 3420,
+      "elapsed_seconds": 0.2975,
+      "docs_per_second": 11494.1
+    },
+    {
+      "batch_size": 1000,
+      "inserted_docs": 3420,
+      "elapsed_seconds": 0.1914,
+      "docs_per_second": 17870.7
+    },
+    {
+      "batch_size": 5000,
+      "inserted_docs": 3420,
+      "elapsed_seconds": 0.0891,
+      "docs_per_second": 38398.8
+    }
+  ],
+  "best_batch_size": 5000,
+  "peak_ingest_docs_per_second": 38398.8,
+  "scale_tiers": [
+    {
+      "target_records": 10000,
+      "inserted_docs": 10000,
+      "failed_docs": 0,
+      "batch_size": 5000,
+      "window_start": "2026-11-30T07:13:00+00:00",
+      "window_end": "2026-11-30T10:09:00+00:00",
+      "generation_seconds": 0.1524,
+      "write_seconds": 0.2326,
+      "elapsed_seconds": 0.3928,
+      "docs_per_second": 25458.0,
+      "write_docs_per_second": 42987.3,
+      "storage": {
+        "db_stats": {
+          "available": true,
+          "db": "grid_risk_engine_bench",
+          "collections": 5,
+          "objects": 457,
+          "dataSize": 558207.0,
+          "storageSize": 126976.0,
+          "indexSize": 372736.0,
+          "totalSize": 499712.0
+        },
+        "grid_telemetry": {
+          "available": true,
+          "ns": "grid_risk_engine_bench.grid_telemetry",
+          "size": 258749,
+          "storageSize": 4096,
+          "freeStorageSize": 0,
+          "totalIndexSize": 20480,
+          "totalSize": 24576,
+          "nindexes": 5,
+          "indexSizes": {
+            "metadata_1_timestamp_1": 4096,
+            "idx_telemetry_asset_ts": 4096,
+            "idx_telemetry_feeder_ts": 4096,
+            "idx_telemetry_substation_ts": 4096,
+            "idx_telemetry_zone_ts": 4096
+          },
+          "timeseries": {
+            "bucketsNs": "grid_risk_engine_bench.system.buckets.grid_telemetry",
+            "bucketCount": 57,
+            "avgBucketSize": 4539,
+            "numActiveBuckets": 57,
+            "numBucketInserts": 57,
+            "numBucketUpdates": 57,
+            "numBucketsOpenedDueToMetadata": 57,
+            "numBucketsClosedDueToCount": 0,
+            "numBucketsClosedDueToSchemaChange": 0,
+            "numBucketsClosedDueToSize": 0,
+            "numBucketsClosedDueToTimeForward": 0,
+            "numBucketsClosedDueToMemoryThreshold": 0,
+            "numCommits": 114,
+            "numWaits": 0,
+            "numMeasurementsCommitted": 10000,
+            "avgNumMeasurementsPerCommit": 87,
+            "numBucketsClosedDueToReopening": 0,
+            "numBucketsArchivedDueToMemoryThreshold": 0,
+            "numBucketsArchivedDueToTimeBackward": 0,
+            "numBucketsReopened": 0,
+            "numBucketsKeptOpenDueToLargeMeasurements": 0,
+            "numBucketsClosedDueToCachePressure": 0,
+            "numBucketsFrozen": 0,
+            "numCompressedBucketsConvertedToUnsorted": 0,
+            "numBucketsFetched": 0,
+            "numBucketsQueried": 0,
+            "numBucketFetchesFailed": 0,
+            "numBucketQueriesFailed": 57,
+            "numBucketReopeningsFailedDueToEraMismatch": 0,
+            "numBucketReopeningsFailedDueToMalformedIdField": 0,
+            "numBucketReopeningsFailedDueToHashCollision": 0,
+            "numBucketReopeningsFailedDueToMarkedFrozen": 0,
+            "numBucketReopeningsFailedDueToValidator": 0,
+            "numBucketReopeningsFailedDueToMarkedClosed": 0,
+            "numBucketReopeningsFailedDueToMinMaxCalculation": 0,
+            "numBucketReopeningsFailedDueToSchemaGeneration": 0,
+            "numBucketReopeningsFailedDueToUncompressedTimeColumn": 0,
+            "numBucketReopeningsFailedDueToCompressionFailure": 0,
+            "numBucketReopeningsFailedDueToWriteConflict": 0,
+            "numDuplicateBucketsReopened": 0,
+            "numBucketDocumentsTooLargeInsert": 0,
+            "numBucketDocumentsTooLargeUpdate": 0
+          },
+          "document_count": 10000,
+          "compression_ratio": 63.17,
+          "storage_bytes_per_record": 0.41,
+          "total_bytes_per_record": 2.46
+        },
+        "risk_snapshots": {
+          "available": true,
+          "ns": "grid_risk_engine_bench.risk_snapshots",
+          "count": 342,
+          "size": 271753,
+          "avgObjSize": 794,
+          "storageSize": 73728,
+          "freeStorageSize": 0,
+          "totalIndexSize": 184320,
+          "totalSize": 258048,
+          "nindexes": 8,
+          "indexSizes": {
+            "_id_": 24576,
+            "uq_risk_asset_window_end": 24576,
+            "uq_risk_asset_window": 24576,
+            "idx_risk_level_window_score": 24576,
+            "idx_risk_window_score": 24576,
+            "idx_risk_feeder_window": 20480,
+            "idx_risk_substation_window": 20480,
+            "idx_risk_zone_tier_window": 20480
+          },
+          "document_count": 342,
+          "compression_ratio": 3.69,
+          "storage_bytes_per_record": 215.58,
+          "total_bytes_per_record": 754.53
+        }
+      }
+    },
+    {
+      "target_records": 100000,
+      "inserted_docs": 100000,
+      "failed_docs": 0,
+      "batch_size": 5000,
+      "window_start": "2026-11-29T04:54:00+00:00",
+      "window_end": "2026-11-30T10:09:00+00:00",
+      "generation_seconds": 1.8316,
+      "write_seconds": 2.5301,
+      "elapsed_seconds": 4.4254,
+      "docs_per_second": 22596.6,
+      "write_docs_per_second": 39523.8,
+      "storage": {
+        "db_stats": {
+          "available": true,
+          "db": "grid_risk_engine_bench",
+          "collections": 5,
+          "objects": 582,
+          "dataSize": 2244168.0,
+          "storageSize": 126976.0,
+          "indexSize": 372736.0,
+          "totalSize": 499712.0
+        },
+        "grid_telemetry": {
+          "available": true,
+          "ns": "grid_risk_engine_bench.grid_telemetry",
+          "size": 1944710,
+          "storageSize": 4096,
+          "freeStorageSize": 0,
+          "totalIndexSize": 20480,
+          "totalSize": 24576,
+          "nindexes": 5,
+          "indexSizes": {
+            "metadata_1_timestamp_1": 4096,
+            "idx_telemetry_asset_ts": 4096,
+            "idx_telemetry_feeder_ts": 4096,
+            "idx_telemetry_substation_ts": 4096,
+            "idx_telemetry_zone_ts": 4096
+          },
+          "timeseries": {
+            "bucketsNs": "grid_risk_engine_bench.system.buckets.grid_telemetry",
+            "bucketCount": 182,
+            "avgBucketSize": 10685,
+            "numActiveBuckets": 57,
+            "numBucketInserts": 182,
+            "numBucketUpdates": 1082,
+            "numBucketsOpenedDueToMetadata": 57,
+            "numBucketsClosedDueToCount": 57,
+            "numBucketsClosedDueToSchemaChange": 68,
+            "numBucketsClosedDueToSize": 0,
+            "numBucketsClosedDueToTimeForward": 0,
+            "numBucketsClosedDueToMemoryThreshold": 0,
+            "numCommits": 1264,
+            "numWaits": 0,
+            "numMeasurementsCommitted": 100000,
+            "avgNumMeasurementsPerCommit": 79,
+            "numBucketsClosedDueToReopening": 0,
+            "numBucketsArchivedDueToMemoryThreshold": 0,
+            "numBucketsArchivedDueToTimeBackward": 0,
+            "numBucketsReopened": 0,
+            "numBucketsKeptOpenDueToLargeMeasurements": 0,
+            "numBucketsClosedDueToCachePressure": 0,
+            "numBucketsFrozen": 0,
+            "numCompressedBucketsConvertedToUnsorted": 0,
+            "numBucketsFetched": 0,
+            "numBucketsQueried": 0,
+            "numBucketFetchesFailed": 0,
+            "numBucketQueriesFailed": 57,
+            "numBucketReopeningsFailedDueToEraMismatch": 0,
+            "numBucketReopeningsFailedDueToMalformedIdField": 0,
+            "numBucketReopeningsFailedDueToHashCollision": 0,
+            "numBucketReopeningsFailedDueToMarkedFrozen": 0,
+            "numBucketReopeningsFailedDueToValidator": 0,
+            "numBucketReopeningsFailedDueToMarkedClosed": 0,
+            "numBucketReopeningsFailedDueToMinMaxCalculation": 0,
+            "numBucketReopeningsFailedDueToSchemaGeneration": 0,
+            "numBucketReopeningsFailedDueToUncompressedTimeColumn": 0,
+            "numBucketReopeningsFailedDueToCompressionFailure": 0,
+            "numBucketReopeningsFailedDueToWriteConflict": 0,
+            "numDuplicateBucketsReopened": 0,
+            "numBucketDocumentsTooLargeInsert": 0,
+            "numBucketDocumentsTooLargeUpdate": 0
+          },
+          "document_count": 100000,
+          "compression_ratio": 474.78,
+          "storage_bytes_per_record": 0.04,
+          "total_bytes_per_record": 0.25
+        },
+        "risk_snapshots": {
+          "available": true,
+          "ns": "grid_risk_engine_bench.risk_snapshots",
+          "count": 342,
+          "size": 271753,
+          "avgObjSize": 794,
+          "storageSize": 73728,
+          "freeStorageSize": 0,
+          "totalIndexSize": 184320,
+          "totalSize": 258048,
+          "nindexes": 8,
+          "indexSizes": {
+            "_id_": 24576,
+            "uq_risk_asset_window_end": 24576,
+            "uq_risk_asset_window": 24576,
+            "idx_risk_level_window_score": 24576,
+            "idx_risk_window_score": 24576,
+            "idx_risk_feeder_window": 20480,
+            "idx_risk_substation_window": 20480,
+            "idx_risk_zone_tier_window": 20480
+          },
+          "document_count": 342,
+          "compression_ratio": 3.69,
+          "storage_bytes_per_record": 215.58,
+          "total_bytes_per_record": 754.53
+        }
+      }
+    },
+    {
+      "target_records": 500000,
+      "inserted_docs": 500000,
+      "failed_docs": 0,
+      "batch_size": 5000,
+      "window_start": "2026-11-24T07:57:00+00:00",
+      "window_end": "2026-11-30T10:09:00+00:00",
+      "generation_seconds": 8.8185,
+      "write_seconds": 12.0726,
+      "elapsed_seconds": 21.2451,
+      "docs_per_second": 23534.8,
+      "write_docs_per_second": 41416.1,
+      "storage": {
+        "db_stats": {
+          "available": true,
+          "db": "grid_risk_engine_bench",
+          "collections": 5,
+          "objects": 1374,
+          "dataSize": 10093383.0,
+          "storageSize": 6742016.0,
+          "indexSize": 569344.0,
+          "totalSize": 7311360.0
+        },
+        "grid_telemetry": {
+          "available": true,
+          "ns": "grid_risk_engine_bench.grid_telemetry",
+          "size": 9793925,
+          "storageSize": 6582272,
+          "freeStorageSize": 0,
+          "totalIndexSize": 200704,
+          "totalSize": 6782976,
+          "nindexes": 5,
+          "indexSizes": {
+            "metadata_1_timestamp_1": 49152,
+            "idx_telemetry_asset_ts": 49152,
+            "idx_telemetry_feeder_ts": 36864,
+            "idx_telemetry_substation_ts": 32768,
+            "idx_telemetry_zone_ts": 32768
+          },
+          "timeseries": {
+            "bucketsNs": "grid_risk_engine_bench.system.buckets.grid_telemetry",
+            "bucketCount": 974,
+            "avgBucketSize": 10055,
+            "numActiveBuckets": 57,
+            "numBucketInserts": 974,
+            "numBucketUpdates": 5592,
+            "numBucketsOpenedDueToMetadata": 57,
+            "numBucketsClosedDueToCount": 435,
+            "numBucketsClosedDueToSchemaChange": 482,
+            "numBucketsClosedDueToSize": 0,
+            "numBucketsClosedDueToTimeForward": 0,
+            "numBucketsClosedDueToMemoryThreshold": 0,
+            "numCommits": 6566,
+            "numWaits": 0,
+            "numMeasurementsCommitted": 500000,
+            "avgNumMeasurementsPerCommit": 76,
+            "numBucketsClosedDueToReopening": 0,
+            "numBucketsArchivedDueToMemoryThreshold": 0,
+            "numBucketsArchivedDueToTimeBackward": 0,
+            "numBucketsReopened": 0,
+            "numBucketsKeptOpenDueToLargeMeasurements": 0,
+            "numBucketsClosedDueToCachePressure": 0,
+            "numBucketsFrozen": 0,
+            "numCompressedBucketsConvertedToUnsorted": 0,
+            "numBucketsFetched": 0,
+            "numBucketsQueried": 0,
+            "numBucketFetchesFailed": 0,
+            "numBucketQueriesFailed": 57,
+            "numBucketReopeningsFailedDueToEraMismatch": 0,
+            "numBucketReopeningsFailedDueToMalformedIdField": 0,
+            "numBucketReopeningsFailedDueToHashCollision": 0,
+            "numBucketReopeningsFailedDueToMarkedFrozen": 0,
+            "numBucketReopeningsFailedDueToValidator": 0,
+            "numBucketReopeningsFailedDueToMarkedClosed": 0,
+            "numBucketReopeningsFailedDueToMinMaxCalculation": 0,
+            "numBucketReopeningsFailedDueToSchemaGeneration": 0,
+            "numBucketReopeningsFailedDueToUncompressedTimeColumn": 0,
+            "numBucketReopeningsFailedDueToCompressionFailure": 0,
+            "numBucketReopeningsFailedDueToWriteConflict": 0,
+            "numDuplicateBucketsReopened": 0,
+            "numBucketDocumentsTooLargeInsert": 0,
+            "numBucketDocumentsTooLargeUpdate": 0
+          },
+          "document_count": 500000,
+          "compression_ratio": 1.49,
+          "storage_bytes_per_record": 13.16,
+          "total_bytes_per_record": 13.57
+        },
+        "risk_snapshots": {
+          "available": true,
+          "ns": "grid_risk_engine_bench.risk_snapshots",
+          "count": 342,
+          "size": 271753,
+          "avgObjSize": 794,
+          "storageSize": 73728,
+          "freeStorageSize": 0,
+          "totalIndexSize": 184320,
+          "totalSize": 258048,
+          "nindexes": 8,
+          "indexSizes": {
+            "_id_": 24576,
+            "uq_risk_asset_window_end": 24576,
+            "uq_risk_asset_window": 24576,
+            "idx_risk_level_window_score": 24576,
+            "idx_risk_window_score": 24576,
+            "idx_risk_feeder_window": 20480,
+            "idx_risk_substation_window": 20480,
+            "idx_risk_zone_tier_window": 20480
+          },
+          "document_count": 342,
+          "compression_ratio": 3.69,
+          "storage_bytes_per_record": 215.58,
+          "total_bytes_per_record": 754.53
+        }
+      }
+    }
+  ],
+  "risk_aggregation": {
+    "mode": "merge",
+    "snapshots_written": 57,
+    "first_run_ms": 2285.89,
+    "idempotent_rerun_ms": 2131.13,
+    "idempotent_count_match": true
+  },
+  "index_benchmarks": {
+    "available": true,
+    "dropped_indexes": {
+      "grid_telemetry": [
+        "idx_telemetry_asset_ts",
+        "idx_telemetry_feeder_ts",
+        "idx_telemetry_substation_ts",
+        "idx_telemetry_zone_ts",
+        "metadata_1_timestamp_1"
+      ],
+      "risk_snapshots": [
+        "idx_risk_feeder_window",
+        "idx_risk_level_window_score",
+        "idx_risk_substation_window",
+        "idx_risk_window_score",
+        "idx_risk_zone_tier_window",
+        "uq_risk_asset_window",
+        "uq_risk_asset_window_end"
+      ]
+    },
+    "created_indexes": {
+      "grid_telemetry": [
+        "idx_telemetry_asset_ts",
+        "idx_telemetry_feeder_ts",
+        "idx_telemetry_substation_ts",
+        "idx_telemetry_zone_ts"
+      ],
+      "risk_snapshots": [
+        "uq_risk_asset_window_end",
+        "uq_risk_asset_window",
+        "idx_risk_level_window_score",
+        "idx_risk_window_score",
+        "idx_risk_feeder_window",
+        "idx_risk_substation_window",
+        "idx_risk_zone_tier_window"
+      ]
+    },
+    "iterations": 3,
+    "comparisons": [
+      {
+        "id": "Q1_telemetry_asset_range",
+        "title": "Telemetry range lookup by asset_id + timestamp",
+        "collection": "grid_telemetry",
+        "kind": "find",
+        "before": {
+          "executionTimeMillis": 33.0,
+          "wallTimeMillis": 35.42,
+          "totalDocsExamined": 974,
+          "totalKeysExamined": 0,
+          "nReturned": 8772,
+          "scanType": "CLUSTERED_SCAN",
+          "stages": [
+            "CLUSTERED_IXSCAN",
+            "$match",
+            "$_internalUnpackBucket",
+            "$_internalBoundedSort"
+          ],
+          "indexNames": [],
+          "iterations": 3
+        },
+        "after": {
+          "executionTimeMillis": 25.0,
+          "wallTimeMillis": 26.99,
+          "totalDocsExamined": 66,
+          "totalKeysExamined": 67,
+          "nReturned": 8772,
+          "scanType": "IXSCAN",
+          "stages": [
+            "FETCH",
+            "IXSCAN",
+            "$_internalUnpackBucket",
+            "$_internalBoundedSort"
+          ],
+          "indexNames": [
+            "idx_telemetry_asset_ts"
+          ],
+          "iterations": 3
+        },
+        "docs_examined_reduction_pct": 93.2,
+        "wall_speedup_x": 1.31
+      },
+      {
+        "id": "Q2_telemetry_feeder_range",
+        "title": "Telemetry range lookup by feeder_id + timestamp",
+        "collection": "grid_telemetry",
+        "kind": "find",
+        "before": {
+          "executionTimeMillis": 133.0,
+          "wallTimeMillis": 135.19,
+          "totalDocsExamined": 974,
+          "totalKeysExamined": 0,
+          "nReturned": 35088,
+          "scanType": "CLUSTERED_SCAN",
+          "stages": [
+            "CLUSTERED_IXSCAN",
+            "$match",
+            "$_internalUnpackBucket",
+            "$_internalBoundedSort"
+          ],
+          "indexNames": [],
+          "iterations": 3
+        },
+        "after": {
+          "executionTimeMillis": 186.0,
+          "wallTimeMillis": 188.28,
+          "totalDocsExamined": 191,
+          "totalKeysExamined": 192,
+          "nReturned": 35088,
+          "scanType": "IXSCAN",
+          "stages": [
+            "FETCH",
+            "IXSCAN",
+            "$_internalUnpackBucket",
+            "$_internalBoundedSort"
+          ],
+          "indexNames": [
+            "idx_telemetry_feeder_ts"
+          ],
+          "iterations": 3
+        },
+        "docs_examined_reduction_pct": 80.4,
+        "wall_speedup_x": 0.72
+      },
+      {
+        "id": "A1_risk_aggregator_zone",
+        "title": "Risk aggregation pipeline on grid_telemetry (zone filter)",
+        "collection": "grid_telemetry",
+        "kind": "aggregate",
+        "before": {
+          "executionTimeMillis": 768.0,
+          "wallTimeMillis": 771.73,
+          "totalDocsExamined": 974,
+          "totalKeysExamined": 0,
+          "nReturned": 19,
+          "scanType": "CLUSTERED_SCAN",
+          "stages": [
+            "project",
+            "block_to_row",
+            "filter",
+            "ts_bucket_to_cellblock",
+            "scan",
+            "UNPACK_TS_BUCKET",
+            "CLUSTERED_IXSCAN",
+            "$group",
+            "$lookup",
+            "$addFields",
+            "$project"
+          ],
+          "indexNames": [],
+          "iterations": 3
+        },
+        "after": {
+          "executionTimeMillis": 738.0,
+          "wallTimeMillis": 740.77,
+          "totalDocsExamined": 632,
+          "totalKeysExamined": 632,
+          "nReturned": 19,
+          "scanType": "IXSCAN",
+          "stages": [
+            "project",
+            "block_to_row",
+            "filter",
+            "ts_bucket_to_cellblock",
+            "nlj",
+            "ixscan_generic",
+            "limit",
+            "seek",
+            "UNPACK_TS_BUCKET",
+            "FETCH",
+            "IXSCAN",
+            "$group",
+            "$lookup",
+            "$addFields",
+            "$project"
+          ],
+          "indexNames": [
+            "idx_telemetry_zone_ts"
+          ],
+          "iterations": 3
+        },
+        "docs_examined_reduction_pct": 35.1,
+        "wall_speedup_x": 1.04
+      },
+      {
+        "id": "Q3_risk_leaderboard_top10",
+        "title": "Top-10 risk_snapshots leaderboard sorted by risk_score",
+        "collection": "risk_snapshots",
+        "kind": "find",
+        "before": {
+          "executionTimeMillis": 0.0,
+          "wallTimeMillis": 1.42,
+          "totalDocsExamined": 342,
+          "totalKeysExamined": 0,
+          "nReturned": 10,
+          "scanType": "COLLSCAN",
+          "stages": [
+            "SORT",
+            "COLLSCAN"
+          ],
+          "indexNames": [],
+          "iterations": 3
+        },
+        "after": {
+          "executionTimeMillis": 0.0,
+          "wallTimeMillis": 0.98,
+          "totalDocsExamined": 10,
+          "totalKeysExamined": 10,
+          "nReturned": 10,
+          "scanType": "IXSCAN",
+          "stages": [
+            "LIMIT",
+            "FETCH",
+            "IXSCAN"
+          ],
+          "indexNames": [
+            "idx_risk_window_score"
+          ],
+          "iterations": 3
+        },
+        "docs_examined_reduction_pct": 97.1,
+        "wall_speedup_x": 1.45
+      },
+      {
+        "id": "Q4_risk_zone_tier_filter",
+        "title": "HIGH/CRITICAL risk_snapshots filtered by zone_type & window",
+        "collection": "risk_snapshots",
+        "kind": "find",
+        "before": {
+          "executionTimeMillis": 0.0,
+          "wallTimeMillis": 1.22,
+          "totalDocsExamined": 342,
+          "totalKeysExamined": 0,
+          "nReturned": 70,
+          "scanType": "COLLSCAN",
+          "stages": [
+            "SORT",
+            "COLLSCAN"
+          ],
+          "indexNames": [],
+          "iterations": 3
+        },
+        "after": {
+          "executionTimeMillis": 1.0,
+          "wallTimeMillis": 2.27,
+          "totalDocsExamined": 70,
+          "totalKeysExamined": 70,
+          "nReturned": 70,
+          "scanType": "IXSCAN",
+          "stages": [
+            "FETCH",
+            "SORT_MERGE",
+            "IXSCAN"
+          ],
+          "indexNames": [
+            "idx_risk_zone_tier_window"
+          ],
+          "iterations": 3
+        },
+        "docs_examined_reduction_pct": 79.5,
+        "wall_speedup_x": 0.54
+      }
+    ]
+  },
+  "storage": {
+    "db_stats": {
+      "available": true,
+      "db": "grid_risk_engine_bench",
+      "collections": 5,
+      "objects": 1374,
+      "dataSize": 10093944.0,
+      "storageSize": 6742016.0,
+      "indexSize": 536576.0,
+      "totalSize": 7278592.0
+    },
+    "grid_telemetry": {
+      "available": true,
+      "ns": "grid_risk_engine_bench.grid_telemetry",
+      "size": 9793925,
+      "storageSize": 6582272,
+      "freeStorageSize": 0,
+      "totalIndexSize": 167936,
+      "totalSize": 6750208,
+      "nindexes": 4,
+      "indexSizes": {
+        "idx_telemetry_asset_ts": 53248,
+        "idx_telemetry_feeder_ts": 40960,
+        "idx_telemetry_substation_ts": 36864,
+        "idx_telemetry_zone_ts": 36864
+      },
+      "timeseries": {
+        "bucketsNs": "grid_risk_engine_bench.system.buckets.grid_telemetry",
+        "bucketCount": 974,
+        "avgBucketSize": 10055,
+        "numActiveBuckets": 57,
+        "numBucketInserts": 974,
+        "numBucketUpdates": 5592,
+        "numBucketsOpenedDueToMetadata": 57,
+        "numBucketsClosedDueToCount": 435,
+        "numBucketsClosedDueToSchemaChange": 482,
+        "numBucketsClosedDueToSize": 0,
+        "numBucketsClosedDueToTimeForward": 0,
+        "numBucketsClosedDueToMemoryThreshold": 0,
+        "numCommits": 6566,
+        "numWaits": 0,
+        "numMeasurementsCommitted": 500000,
+        "avgNumMeasurementsPerCommit": 76,
+        "numBucketsClosedDueToReopening": 0,
+        "numBucketsArchivedDueToMemoryThreshold": 0,
+        "numBucketsArchivedDueToTimeBackward": 0,
+        "numBucketsReopened": 0,
+        "numBucketsKeptOpenDueToLargeMeasurements": 0,
+        "numBucketsClosedDueToCachePressure": 0,
+        "numBucketsFrozen": 0,
+        "numCompressedBucketsConvertedToUnsorted": 0,
+        "numBucketsFetched": 0,
+        "numBucketsQueried": 0,
+        "numBucketFetchesFailed": 0,
+        "numBucketQueriesFailed": 57,
+        "numBucketReopeningsFailedDueToEraMismatch": 0,
+        "numBucketReopeningsFailedDueToMalformedIdField": 0,
+        "numBucketReopeningsFailedDueToHashCollision": 0,
+        "numBucketReopeningsFailedDueToMarkedFrozen": 0,
+        "numBucketReopeningsFailedDueToValidator": 0,
+        "numBucketReopeningsFailedDueToMarkedClosed": 0,
+        "numBucketReopeningsFailedDueToMinMaxCalculation": 0,
+        "numBucketReopeningsFailedDueToSchemaGeneration": 0,
+        "numBucketReopeningsFailedDueToUncompressedTimeColumn": 0,
+        "numBucketReopeningsFailedDueToCompressionFailure": 0,
+        "numBucketReopeningsFailedDueToWriteConflict": 0,
+        "numDuplicateBucketsReopened": 0,
+        "numBucketDocumentsTooLargeInsert": 0,
+        "numBucketDocumentsTooLargeUpdate": 0
+      },
+      "document_count": 500000,
+      "compression_ratio": 1.49,
+      "storage_bytes_per_record": 13.16,
+      "total_bytes_per_record": 13.5
+    },
+    "risk_snapshots": {
+      "available": true,
+      "ns": "grid_risk_engine_bench.risk_snapshots",
+      "count": 342,
+      "size": 272314,
+      "avgObjSize": 796,
+      "storageSize": 73728,
+      "freeStorageSize": 0,
+      "totalIndexSize": 184320,
+      "totalSize": 258048,
+      "nindexes": 8,
+      "indexSizes": {
+        "_id_": 24576,
+        "uq_risk_asset_window_end": 24576,
+        "uq_risk_asset_window": 24576,
+        "idx_risk_level_window_score": 24576,
+        "idx_risk_window_score": 24576,
+        "idx_risk_feeder_window": 20480,
+        "idx_risk_substation_window": 20480,
+        "idx_risk_zone_tier_window": 20480
+      },
+      "document_count": 342,
+      "compression_ratio": 3.69,
+      "storage_bytes_per_record": 215.58,
+      "total_bytes_per_record": 754.53
+    }
+  }
+}

@@ -1,10 +1,12 @@
 """Real-time MongoDB Change Stream alert worker with resume-token checkpointing & backoff.
 
-Watches ``risk_snapshots`` (or ``grid_incidents``) for ``insert``, ``update``, and
-``replace`` operations where ``fullDocument.risk_level`` is ``HIGH`` or ``CRITICAL``.
-Persists BSON resume tokens atomically to a local checkpoint file so restarts do not
-miss events, logs/persists alerts cleanly, and recovers from transient stream errors
-with exponential backoff + jitter.
+Watches ``risk_snapshots``, ``grid_incidents``, or ``both`` for ``insert``, ``update``,
+and ``replace`` operations where ``fullDocument.risk_level`` (or ``risk_tier``) is
+``HIGH`` or ``CRITICAL``. Persists BSON resume tokens atomically to a configurable local
+checkpoint file (default ``.data/change_stream_token.json``), routes ``risk_snapshots``
+events through ``src.alerts.incident_manager.process_snapshot_event()``, logs structured
+alert summaries, and handles transient errors with exponential backoff and clean
+SIGINT/SIGTERM shutdown.
 """
 
 from __future__ import annotations
@@ -22,15 +24,14 @@ from pathlib import Path
 from typing import Any, Literal
 
 from bson import json_util
-from pymongo import ASCENDING, ReplaceOne
-from pymongo.collection import Collection
+from pymongo import ASCENDING
 from pymongo.database import Database
 from pymongo.errors import ConnectionFailure, OperationFailure, PyMongoError
 
+from src.alerts.incident_manager import process_snapshot_event
 from src.config import GridSettings, get_settings
 from src.db.connection import (
     close_mongo_client,
-    execute_idempotent_replace_bulk,
     get_database,
     get_incidents_collection,
     get_risk_snapshots_collection,
@@ -39,13 +40,13 @@ from src.logging_utils import configure_logging, get_logger
 
 logger = get_logger(__name__)
 
-WatchTarget = Literal["risk_snapshots", "grid_incidents"]
+WatchTarget = Literal["risk_snapshots", "grid_incidents", "both"]
 HIGH_RISK_LEVELS: tuple[str, ...] = ("HIGH", "CRITICAL")
 WATCHED_OPERATIONS: tuple[str, ...] = ("insert", "update", "replace")
 
 # MongoDB error codes for Change Stream lifecycle handling
 STANDALONE_CS_UNSUPPORTED_CODE = 40573
-INVALID_RESUME_TOKEN_CODES: frozenset[int] = frozenset({260, 280, 286})
+INVALID_RESUME_TOKEN_CODES: frozenset[int] = frozenset({260, 280, 286, 40647})
 RETRYABLE_STREAM_CODES: frozenset[int] = frozenset(
     {
         6,  # HostUnreachable
@@ -70,6 +71,7 @@ class ChangeStreamUnsupportedError(RuntimeError):
 
 def build_change_stream_pipeline(
     *,
+    collections: tuple[str, ...] | None = None,
     risk_levels: tuple[str, ...] = HIGH_RISK_LEVELS,
     operations: tuple[str, ...] = WATCHED_OPERATIONS,
 ) -> list[dict[str, Any]]:
@@ -77,15 +79,41 @@ def build_change_stream_pipeline(
 
     Includes ``replace`` alongside ``insert`` and ``update`` because ``$merge`` with
     ``whenMatched: "replace"`` emits ``replace`` events in MongoDB Change Streams.
+    Matches both ``fullDocument.risk_level`` (``src/risk/pipeline.py``) and
+    ``fullDocument.risk_tier`` (``scripts/run_pipeline.py`` / ``src/risk/aggregator.py``).
     """
-    return [
-        {
-            "$match": {
-                "operationType": {"$in": list(operations)},
-                "fullDocument.risk_level": {"$in": list(risk_levels)},
-            }
-        }
-    ]
+    match_stage: dict[str, Any] = {
+        "operationType": {"$in": list(operations)},
+        "$or": [
+            {"fullDocument.risk_level": {"$in": list(risk_levels)}},
+            {"fullDocument.risk_tier": {"$in": list(risk_levels)}},
+        ],
+    }
+    if collections:
+        match_stage["ns.coll"] = {"$in": list(collections)}
+    return [{"$match": match_stage}]
+
+
+def matches_alert_filter(
+    change: dict[str, Any],
+    *,
+    collections: tuple[str, ...] | None = None,
+    risk_levels: tuple[str, ...] = HIGH_RISK_LEVELS,
+    operations: tuple[str, ...] = WATCHED_OPERATIONS,
+) -> bool:
+    """Client-side defensive filter mirroring ``build_change_stream_pipeline``."""
+    op = change.get("operationType")
+    if op not in operations:
+        return False
+    if collections is not None:
+        ns_coll = (change.get("ns") or {}).get("coll")
+        if ns_coll is not None and ns_coll not in collections:
+            return False
+    doc = change.get("fullDocument")
+    if not isinstance(doc, dict):
+        return False
+    level = doc.get("risk_level") or doc.get("risk_tier")
+    return level in risk_levels
 
 
 class ResumeTokenStore:
@@ -107,6 +135,16 @@ class ResumeTokenStore:
             return token if isinstance(token, dict) else None
         return payload if isinstance(payload, dict) else None
 
+    def load_state(self) -> dict[str, Any]:
+        """Load full checkpoint payload (including metadata), or empty dict."""
+        if not self.path.exists():
+            return {}
+        raw = self.path.read_text(encoding="utf-8").strip()
+        if not raw:
+            return {}
+        payload = json_util.loads(raw)
+        return payload if isinstance(payload, dict) else {}
+
     def save(self, token: dict[str, Any], *, metadata: dict[str, Any] | None = None) -> None:
         """Atomically persist the resume token to disk using a temp file + os.replace."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -121,7 +159,7 @@ class ResumeTokenStore:
         os.replace(tmp_path, self.path)
 
     def clear(self) -> None:
-        """Remove a stale or invalidated checkpoint file."""
+        """Remove a saved/stale checkpoint file."""
         if self.path.exists():
             self.path.unlink()
 
@@ -142,28 +180,31 @@ class WatcherBackoff:
 @dataclass
 class WatcherStats:
     events_processed: int = 0
+    events_skipped: int = 0
     critical_alerts: int = 0
     high_alerts: int = 0
     reconnects: int = 0
     stale_token_resets: int = 0
-    incidents_synced: int = 0
+    incidents_routed: int = 0
     started_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "started_at": self.started_at,
             "events_processed": self.events_processed,
+            "events_skipped": self.events_skipped,
             "critical_alerts": self.critical_alerts,
             "high_alerts": self.high_alerts,
             "reconnects": self.reconnects,
             "stale_token_resets": self.stale_token_resets,
-            "incidents_synced": self.incidents_synced,
+            "incidents_routed": self.incidents_routed,
         }
 
 
 def format_alert_record(change: dict[str, Any], source_collection: str) -> dict[str, Any]:
-    """Normalize a Change Stream event into a structured operational alert record."""
+    """Normalize a Change Stream event into a structured operational alert summary."""
     doc = change.get("fullDocument") or {}
+    level = doc.get("risk_level") or doc.get("risk_tier")
     return {
         "alerted_at": datetime.now(timezone.utc).isoformat(),
         "source_collection": source_collection,
@@ -173,7 +214,7 @@ def format_alert_record(change: dict[str, Any], source_collection: str) -> dict[
         "feeder_id": doc.get("feeder_id"),
         "substation_id": doc.get("substation_id"),
         "zone_type": doc.get("zone_type"),
-        "risk_level": doc.get("risk_level"),
+        "risk_level": level,
         "risk_score": doc.get("risk_score"),
         "dominant_driver": doc.get("dominant_driver"),
         "triggered_reasons": list(doc.get("triggered_reasons") or []),
@@ -183,7 +224,7 @@ def format_alert_record(change: dict[str, Any], source_collection: str) -> dict[
 
 
 class GridAlertWatcher:
-    """Resilient Change Stream worker that checkpoints resume tokens and persists alerts."""
+    """Resilient Change Stream worker that checkpoints resume tokens and routes alerts."""
 
     def __init__(
         self,
@@ -191,9 +232,9 @@ class GridAlertWatcher:
         *,
         settings: GridSettings | None = None,
         target: WatchTarget = "risk_snapshots",
-        checkpoint_path: str | Path = ".checkpoints/change_stream_resume_token.json",
+        checkpoint_path: str | Path | None = None,
         alert_log_path: str | Path | None = "reports/alerts_stream.jsonl",
-        sync_incidents: bool = True,
+        route_incidents: bool = True,
         backoff: WatcherBackoff | None = None,
         max_consecutive_errors: int = 10,
         max_await_time_ms: int = 1000,
@@ -203,15 +244,12 @@ class GridAlertWatcher:
     ) -> None:
         self.db = db
         self.settings = settings or get_settings()
-        self.target = target
-        self.collection_name = (
-            self.settings.risk_collection
-            if target == "risk_snapshots"
-            else self.settings.incidents_collection
-        )
-        self.checkpoint = ResumeTokenStore(checkpoint_path)
+        self.target: WatchTarget = target
+        self.watched_collections: tuple[str, ...] = self._resolve_watched_collections()
+        token_file = checkpoint_path if checkpoint_path is not None else self.settings.change_stream_token_path
+        self.checkpoint = ResumeTokenStore(token_file)
         self.alert_log_path = Path(alert_log_path) if alert_log_path else None
-        self.sync_incidents = sync_incidents and (target == "risk_snapshots")
+        self.route_incidents = route_incidents
         self.backoff = backoff or WatcherBackoff()
         self.max_consecutive_errors = max(1, max_consecutive_errors)
         self.max_await_time_ms = max(100, max_await_time_ms)
@@ -221,13 +259,28 @@ class GridAlertWatcher:
         self._stop_requested = False
         self.stats = WatcherStats()
 
+    def _resolve_watched_collections(self) -> tuple[str, ...]:
+        if self.target == "risk_snapshots":
+            return (self.settings.risk_collection,)
+        if self.target == "grid_incidents":
+            return (self.settings.incidents_collection,)
+        return (self.settings.risk_collection, self.settings.incidents_collection)
+
     def request_stop(self) -> None:
+        """Signal the watch loop to exit cleanly after the current iteration."""
         self._stop_requested = True
 
-    def _get_watched_collection(self) -> Collection[dict[str, Any]]:
+    def _get_watch_target(self) -> Any:
+        """Return the PyMongo Collection (single target) or Database (both targets) to watch."""
         if self.target == "risk_snapshots":
             return get_risk_snapshots_collection(db=self.db, settings=self.settings)
-        return get_incidents_collection(db=self.db, settings=self.settings)
+        if self.target == "grid_incidents":
+            return get_incidents_collection(db=self.db, settings=self.settings)
+        return self.db
+
+    def _build_pipeline(self) -> list[dict[str, Any]]:
+        colls = self.watched_collections if self.target == "both" else None
+        return build_change_stream_pipeline(collections=colls)
 
     def _persist_alert_line(self, alert: dict[str, Any]) -> None:
         if self.alert_log_path is None:
@@ -236,61 +289,27 @@ class GridAlertWatcher:
         with self.alert_log_path.open("a", encoding="utf-8") as fh:
             fh.write(json_util.dumps(alert) + "\n")
 
-    def _sync_incident_from_snapshot(self, doc: dict[str, Any]) -> None:
-        """Ensure an active grid_incidents document exists when watching risk_snapshots."""
-        asset_id = doc.get("asset_id")
-        level = doc.get("risk_level")
-        if not asset_id or level not in HIGH_RISK_LEVELS:
-            return
+    def _event_collection_name(self, change: dict[str, Any]) -> str:
+        ns_coll = (change.get("ns") or {}).get("coll")
+        if isinstance(ns_coll, str) and ns_coll:
+            return ns_coll
+        return self.watched_collections[0]
 
-        now = datetime.now(timezone.utc)
-        win_end = doc.get("window_end") or now
-        if isinstance(win_end, datetime) and win_end.tzinfo is None:
-            win_end = win_end.replace(tzinfo=timezone.utc)
-        day_token = win_end.strftime("%Y%m%d") if isinstance(win_end, datetime) else now.strftime("%Y%m%d")
-        incident_id = f"INC-{asset_id}-{day_token}"
+    def handle_change(self, change: dict[str, Any]) -> dict[str, Any] | None:
+        """Filter, route through incident_manager, log, persist, and checkpoint one event."""
+        token = change.get("_id")
+        source_coll = self._event_collection_name(change)
 
-        inc_coll = get_incidents_collection(db=self.db, settings=self.settings)
-        prior = inc_coll.find_one({"incident_id": incident_id}, {"_id": 0})
-        status = prior["status"] if prior and prior.get("status") == "ACKNOWLEDGED" else "OPEN"
-        opened_at = prior["opened_at"] if prior else win_end
-        acknowledged_by = prior.get("acknowledged_by") if prior else None
+        if not matches_alert_filter(change, collections=self.watched_collections):
+            self.stats.events_skipped += 1
+            if isinstance(token, dict):
+                self.checkpoint.save(
+                    token,
+                    metadata={"collection": source_coll, "skipped": True},
+                )
+            return None
 
-        reasons = list(doc.get("triggered_reasons") or [])
-        incident_doc = {
-            "incident_id": incident_id,
-            "asset_id": asset_id,
-            "asset_name": doc.get("asset_name", asset_id),
-            "asset_type": doc.get("asset_type", "unknown"),
-            "feeder_id": doc.get("feeder_id", "UNKNOWN"),
-            "substation_id": doc.get("substation_id", "UNKNOWN"),
-            "zone_type": doc.get("zone_type", "unknown"),
-            "incident_type": doc.get("dominant_driver", "elevated_risk"),
-            "severity": "CRITICAL" if level == "CRITICAL" else "HIGH",
-            "status": status,
-            "risk_score": float(doc.get("risk_score", 0.0)),
-            "risk_level": level,
-            "risk_tier": "CRITICAL" if level == "CRITICAL" else "HIGH",
-            "dominant_driver": doc.get("dominant_driver", "elevated_risk"),
-            "triggered_reasons": reasons,
-            "recommended_action": doc.get("recommended_action", ""),
-            "summary": f"{level} alert ({float(doc.get('risk_score', 0.0)):.1f}/100) on {doc.get('asset_name', asset_id)}: "
-            + "; ".join(reasons),
-            "window_start": doc.get("window_start", win_end),
-            "window_end": win_end,
-            "opened_at": opened_at,
-            "updated_at": now,
-            "resolved_at": None,
-            "acknowledged_by": acknowledged_by,
-        }
-        execute_idempotent_replace_bulk(
-            inc_coll, [ReplaceOne({"incident_id": incident_id}, incident_doc, upsert=True)]
-        )
-        self.stats.incidents_synced += 1
-
-    def handle_change(self, change: dict[str, Any]) -> dict[str, Any]:
-        """Process one Change Stream event: log, persist alert, sync incident, checkpoint token."""
-        alert = format_alert_record(change, self.collection_name)
+        alert = format_alert_record(change, source_coll)
         level = alert.get("risk_level")
         self.stats.events_processed += 1
         if level == "CRITICAL":
@@ -298,23 +317,37 @@ class GridAlertWatcher:
         elif level == "HIGH":
             self.stats.high_alerts += 1
 
-        logger.warning("Grid risk alert received", extra=alert)
-        self._persist_alert_line(alert)
+        # Route risk_snapshots alerts through existing incident_manager.py logic
+        if (
+            self.route_incidents
+            and source_coll == self.settings.risk_collection
+            and isinstance(change.get("fullDocument"), dict)
+        ):
+            outcome = process_snapshot_event(
+                self.db,
+                change["fullDocument"],
+                settings=self.settings,
+            )
+            alert["incident_action"] = outcome.get("action")
+            if outcome.get("incident_id"):
+                alert["incident_id"] = outcome["incident_id"]
+            if outcome.get("action") == "opened_or_updated":
+                self.stats.incidents_routed += 1
 
-        if self.sync_incidents and isinstance(change.get("fullDocument"), dict):
-            self._sync_incident_from_snapshot(change["fullDocument"])
+        logger.warning("Grid risk alert triggered", extra=alert)
+        self._persist_alert_line(alert)
 
         if self._on_alert is not None:
             self._on_alert(alert)
 
-        token = change.get("_id")
         if isinstance(token, dict):
             self.checkpoint.save(
                 token,
                 metadata={
-                    "collection": self.collection_name,
+                    "collection": source_coll,
                     "asset_id": alert.get("asset_id"),
                     "risk_level": level,
+                    "incident_id": alert.get("incident_id"),
                 },
             )
         return alert
@@ -328,15 +361,16 @@ class GridAlertWatcher:
         poll_interval_s: float = 2.0,
     ) -> WatcherStats:
         """Open the MongoDB Change Stream loop with resume tokens and exponential backoff."""
-        pipeline = build_change_stream_pipeline()
-        collection = self._get_watched_collection()
+        pipeline = self._build_pipeline()
+        watchable = self._get_watch_target()
         deadline = (time.monotonic() + max_seconds) if max_seconds is not None else None
         consecutive_errors = 0
 
         logger.info(
             "Starting Change Stream alert worker",
             extra={
-                "collection": self.collection_name,
+                "target": self.target,
+                "watched_collections": list(self.watched_collections),
                 "checkpoint_path": str(self.checkpoint.path),
                 "alert_log_path": str(self.alert_log_path) if self.alert_log_path else None,
             },
@@ -353,22 +387,28 @@ class GridAlertWatcher:
                 "full_document": "updateLookup",
                 "max_await_time_ms": self.max_await_time_ms,
             }
-            if resume_token is not None:
+            if (
+                isinstance(resume_token, dict)
+                and "poll_last_ts_by_coll" not in resume_token
+                and "poll_last_ts" not in resume_token
+            ):
                 watch_kwargs["resume_after"] = resume_token
 
             try:
-                with collection.watch(pipeline, **watch_kwargs) as stream:
+                with watchable.watch(pipeline, **watch_kwargs) as stream:
                     consecutive_errors = 0
                     while not self._stop_requested:
                         if deadline is not None and time.monotonic() >= deadline:
                             return self.stats
                         change = stream.try_next()
                         if change is None:
-                            # Persist periodic heartbeat resume token if stream advances
                             if isinstance(stream.resume_token, dict) and resume_token is None:
                                 self.checkpoint.save(
                                     stream.resume_token,
-                                    metadata={"collection": self.collection_name, "heartbeat": True},
+                                    metadata={
+                                        "target": self.target,
+                                        "heartbeat": True,
+                                    },
                                 )
                                 resume_token = stream.resume_token
                             continue
@@ -381,7 +421,7 @@ class GridAlertWatcher:
                     if poll_fallback:
                         logger.warning(
                             "MongoDB server is standalone (Change Streams require a replica set); "
-                            "switching to polling fallback mode",
+                            "switching to checkpointed polling fallback",
                             extra={"code": code},
                         )
                         return self._watch_poll_fallback(
@@ -397,7 +437,7 @@ class GridAlertWatcher:
 
                 if code in INVALID_RESUME_TOKEN_CODES:
                     logger.warning(
-                        "Saved Change Stream resume token is expired/invalidated; resetting checkpoint",
+                        "Saved Change Stream resume token expired/invalidated; resetting checkpoint",
                         extra={"code": code, "checkpoint_path": str(self.checkpoint.path)},
                     )
                     self.checkpoint.clear()
@@ -433,6 +473,7 @@ class GridAlertWatcher:
                 )
                 self._sleep(delay)
 
+        logger.info("Change Stream alert worker stopped cleanly", extra=self.stats.as_dict())
         return self.stats
 
     def _watch_poll_fallback(
@@ -443,39 +484,56 @@ class GridAlertWatcher:
         poll_interval_s: float,
     ) -> WatcherStats:
         """Timestamp-checkpointed polling fallback for standalone MongoDB servers."""
-        collection = self._get_watched_collection()
-        ts_field = "computed_at" if self.target == "risk_snapshots" else "updated_at"
-        seen_keys: set[tuple[Any, Any]] = set()
-        last_ts: datetime | None = None
+        seen_keys: set[tuple[Any, ...]] = set()
+        last_ts_by_coll: dict[str, datetime] = {}
 
         saved = self.checkpoint.load()
-        if isinstance(saved, dict) and isinstance(saved.get("poll_last_ts"), datetime):
-            last_ts = saved["poll_last_ts"]
+        if isinstance(saved, dict):
+            poll_map = saved.get("poll_last_ts_by_coll")
+            if isinstance(poll_map, dict):
+                for cname, ts_val in poll_map.items():
+                    if isinstance(ts_val, datetime):
+                        last_ts_by_coll[cname] = ts_val
+            elif isinstance(saved.get("poll_last_ts"), datetime):
+                last_ts_by_coll[self.watched_collections[0]] = saved["poll_last_ts"]
 
         while not self._stop_requested:
             if deadline is not None and time.monotonic() >= deadline:
                 break
-            query: dict[str, Any] = {"risk_level": {"$in": list(HIGH_RISK_LEVELS)}}
-            if last_ts is not None:
-                query[ts_field] = {"$gte": last_ts}
 
-            docs = list(collection.find(query).sort([(ts_field, ASCENDING), ("asset_id", ASCENDING)]))
-            for doc in docs:
-                key = (doc.get("asset_id"), doc.get("window_end"), doc.get(ts_field))
-                if key in seen_keys:
-                    continue
-                seen_keys.add(key)
-                synthetic_ts = doc.get(ts_field) or datetime.now(timezone.utc)
-                change = {
-                    "_id": {"poll_last_ts": synthetic_ts, "asset_id": doc.get("asset_id")},
-                    "operationType": "insert",
-                    "fullDocument": doc,
+            for coll_name in self.watched_collections:
+                coll = self.db[coll_name]
+                ts_field = "computed_at" if coll_name == self.settings.risk_collection else "updated_at"
+                query: dict[str, Any] = {
+                    "$or": [
+                        {"risk_level": {"$in": list(HIGH_RISK_LEVELS)}},
+                        {"risk_tier": {"$in": list(HIGH_RISK_LEVELS)}},
+                    ]
                 }
-                self.handle_change(change)
-                if isinstance(synthetic_ts, datetime):
-                    last_ts = synthetic_ts
-                if max_events is not None and self.stats.events_processed >= max_events:
-                    return self.stats
+                if coll_name in last_ts_by_coll:
+                    query[ts_field] = {"$gt": last_ts_by_coll[coll_name]}
+
+                docs = list(coll.find(query).sort([(ts_field, ASCENDING), ("asset_id", ASCENDING)]))
+                for doc in docs:
+                    key = (coll_name, doc.get("asset_id"), doc.get("window_end"), doc.get(ts_field))
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    synthetic_ts = doc.get(ts_field) or datetime.now(timezone.utc)
+                    if isinstance(synthetic_ts, datetime):
+                        last_ts_by_coll[coll_name] = synthetic_ts
+                    change = {
+                        "_id": {
+                            "poll_last_ts_by_coll": dict(last_ts_by_coll),
+                            "asset_id": doc.get("asset_id"),
+                        },
+                        "ns": {"db": self.settings.mongodb_db, "coll": coll_name},
+                        "operationType": "insert",
+                        "fullDocument": doc,
+                    }
+                    self.handle_change(change)
+                    if max_events is not None and self.stats.events_processed >= max_events:
+                        return self.stats
 
             if deadline is not None and time.monotonic() >= deadline:
                 break
@@ -490,15 +548,15 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--collection",
-        choices=["risk_snapshots", "grid_incidents"],
+        choices=["risk_snapshots", "grid_incidents", "both"],
         default="risk_snapshots",
-        help="Collection to watch (default: risk_snapshots).",
+        help="Collection(s) to watch: risk_snapshots, grid_incidents, or both (default: risk_snapshots).",
     )
     parser.add_argument(
         "--checkpoint-path",
         type=str,
-        default=".checkpoints/change_stream_resume_token.json",
-        help="Local checkpoint file storing the latest BSON resume token.",
+        default=None,
+        help="Local checkpoint file storing the BSON resume token (default: .data/change_stream_token.json).",
     )
     parser.add_argument(
         "--alert-log-path",
@@ -507,19 +565,23 @@ def _build_parser() -> argparse.ArgumentParser:
         help="JSONL output log for persisted alerts (pass '' to disable).",
     )
     parser.add_argument(
+        "--reset-token",
         "--reset-checkpoint",
+        dest="reset_token",
         action="store_true",
-        help="Clear any existing resume token before starting.",
+        help="Clear any saved resume token before starting the Change Stream.",
     )
     parser.add_argument(
+        "--no-incident-routing",
         "--no-incident-sync",
+        dest="no_incident_routing",
         action="store_true",
-        help="Do not mirror risk_snapshots alerts into grid_incidents.",
+        help="Do not route risk_snapshots alerts through incident_manager.py.",
     )
     parser.add_argument(
         "--poll-fallback",
         action="store_true",
-        help="Automatically fall back to checkpointed polling if MongoDB is standalone (no replica set).",
+        help="Fall back to checkpointed polling if MongoDB is standalone (no replica set).",
     )
     parser.add_argument("--max-events", type=int, default=None, help="Stop after processing N alerts.")
     parser.add_argument("--max-seconds", type=float, default=None, help="Stop after running S seconds.")
@@ -536,12 +598,18 @@ def main(argv: list[str] | None = None) -> int:
         settings = settings.model_copy(update={"mongodb_db": args.db_name})
     configure_logging(level=settings.log_level, log_format=args.log_format or settings.log_format)
 
+    ckpt_path = args.checkpoint_path or settings.change_stream_token_path
     if args.dry_run:
-        store = ResumeTokenStore(args.checkpoint_path)
+        store = ResumeTokenStore(ckpt_path)
+        colls = (
+            (settings.risk_collection, settings.incidents_collection)
+            if args.collection == "both"
+            else None
+        )
         payload = {
             "dry_run": True,
-            "target_collection": args.collection,
-            "pipeline": build_change_stream_pipeline(),
+            "target": args.collection,
+            "pipeline": build_change_stream_pipeline(collections=colls),
             "checkpoint_path": str(store.path),
             "has_saved_resume_token": store.load() is not None,
         }
@@ -554,14 +622,16 @@ def main(argv: list[str] | None = None) -> int:
             db,
             settings=settings,
             target=args.collection,
-            checkpoint_path=args.checkpoint_path,
+            checkpoint_path=ckpt_path,
             alert_log_path=args.alert_log_path or None,
-            sync_incidents=not args.no_incident_sync,
+            route_incidents=not args.no_incident_routing,
         )
-        if args.reset_checkpoint:
+        if args.reset_token:
             watcher.checkpoint.clear()
+            logger.info("Cleared saved Change Stream resume token", extra={"path": str(watcher.checkpoint.path)})
 
-        def _handle_sig(_signum: int, _frame: Any) -> None:
+        def _handle_sig(signum: int, _frame: Any) -> None:
+            logger.info("Shutdown signal received; stopping Change Stream watcher", extra={"signal": signum})
             watcher.request_stop()
 
         for sig in (signal.SIGINT, signal.SIGTERM):

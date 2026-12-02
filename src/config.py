@@ -126,6 +126,16 @@ class GridSettings(BaseSettings):
         validation_alias=AliasChoices("GRID_LOG_FORMAT", "LOG_FORMAT"),
     )
 
+    # Change Stream alert watcher checkpoint path
+    change_stream_token_path: str = Field(
+        default=".data/change_stream_token.json",
+        min_length=1,
+        validation_alias=AliasChoices(
+            "GRID_CHANGE_STREAM_TOKEN_PATH", "CHANGE_STREAM_TOKEN_PATH"
+        ),
+        description="Local JSON file persisting the MongoDB Change Stream resume token.",
+    )
+
     @property
     def mongo_db(self) -> str:
         """Alias for mongodb_db."""

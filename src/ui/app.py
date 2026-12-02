@@ -9,8 +9,15 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
+
+# Ensure repository root is importable when launched via `streamlit run src/ui/app.py`
+_PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
 
 from scripts.seed_topology import generate_hierarchical_topology, seed_topology
 from src.alerts.incident_manager import acknowledge_incident

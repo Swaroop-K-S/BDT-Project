@@ -25,4 +25,5 @@ dist/
 # Benchmark outputs & runtime checkpoints
 benchmark_results*.json
 .checkpoints/
+.data/
 reports/alerts_stream.jsonl
