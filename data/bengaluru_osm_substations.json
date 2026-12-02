@@ -1,0 +1,128 @@
+{
+  "source": "openstreetmap_overpass_cached",
+  "bbox": [12.80, 77.45, 13.18, 77.78],
+  "region": "Bengaluru, Karnataka, India",
+  "fetched_at": "2026-12-03T00:00:00+00:00",
+  "substations": [
+    {
+      "osm_id": "way/189241011",
+      "name": "Peenya 220/66kV Receiving Station",
+      "operator": "KPTCL",
+      "voltage_kv": 220.0,
+      "voltages_raw": "220000;66000",
+      "lat": 13.0285,
+      "lon": 77.5196,
+      "zone_type": "industrial"
+    },
+    {
+      "osm_id": "way/214590302",
+      "name": "Hoodi 220/66kV Receiving Station",
+      "operator": "KPTCL",
+      "voltage_kv": 220.0,
+      "voltages_raw": "220000;66000",
+      "lat": 12.9918,
+      "lon": 77.7159,
+      "zone_type": "industrial"
+    },
+    {
+      "osm_id": "way/302881410",
+      "name": "Electronic City 220/66kV Substation",
+      "operator": "KPTCL",
+      "voltage_kv": 220.0,
+      "voltages_raw": "220000;66000",
+      "lat": 12.8452,
+      "lon": 77.6602,
+      "zone_type": "industrial"
+    },
+    {
+      "osm_id": "way/194502118",
+      "name": "Koramangala 66/11kV BESCOM Substation",
+      "operator": "BESCOM",
+      "voltage_kv": 66.0,
+      "voltages_raw": "66000;11000",
+      "lat": 12.9352,
+      "lon": 77.6245,
+      "zone_type": "commercial"
+    },
+    {
+      "osm_id": "way/205198442",
+      "name": "Indiranagar 66/11kV BESCOM Substation",
+      "operator": "BESCOM",
+      "voltage_kv": 66.0,
+      "voltages_raw": "66000;11000",
+      "lat": 12.9784,
+      "lon": 77.6408,
+      "zone_type": "commercial"
+    },
+    {
+      "osm_id": "node/4810293102",
+      "name": "Ulsoor / MG Road 66/11kV Substation",
+      "operator": "BESCOM",
+      "voltage_kv": 66.0,
+      "voltages_raw": "66000;11000",
+      "lat": 12.9762,
+      "lon": 77.6194,
+      "zone_type": "commercial"
+    },
+    {
+      "osm_id": "way/228190441",
+      "name": "Jayanagar 66/11kV BESCOM Substation",
+      "operator": "BESCOM",
+      "voltage_kv": 66.0,
+      "voltages_raw": "66000;11000",
+      "lat": 12.9299,
+      "lon": 77.5824,
+      "zone_type": "residential"
+    },
+    {
+      "osm_id": "way/176240981",
+      "name": "NRS Rajajinagar 220/66kV Receiving Station",
+      "operator": "KPTCL",
+      "voltage_kv": 220.0,
+      "voltages_raw": "220000;66000",
+      "lat": 12.9982,
+      "lon": 77.5531,
+      "zone_type": "residential"
+    },
+    {
+      "osm_id": "way/298441002",
+      "name": "Yelahanka 220/66kV Substation",
+      "operator": "KPTCL",
+      "voltage_kv": 220.0,
+      "voltages_raw": "220000;66000",
+      "lat": 13.1007,
+      "lon": 77.5963,
+      "zone_type": "residential"
+    },
+    {
+      "osm_id": "node/5120983411",
+      "name": "HSR Layout 66/11kV BESCOM Substation",
+      "operator": "BESCOM",
+      "voltage_kv": 66.0,
+      "voltages_raw": "66000;11000",
+      "lat": 12.9121,
+      "lon": 77.6446,
+      "zone_type": "residential"
+    },
+    {
+      "osm_id": "way/247809112",
+      "name": "Hebbal 110/66kV Receiving Station",
+      "operator": "KPTCL",
+      "voltage_kv": 110.0,
+      "voltages_raw": "110000;66000",
+      "lat": 13.0358,
+      "lon": 77.5970,
+      "zone_type": "commercial"
+    },
+    {
+      "osm_id": "node/4920118421",
+      "name": "Whitefield 66/11kV Substation",
+      "operator": "BESCOM",
+      "voltage_kv": 66.0,
+      "voltages_raw": "66000;11000",
+      "lat": 12.9698,
+      "lon": 77.7499,
+      "zone_type": "industrial"
+    }
+  ]
+}

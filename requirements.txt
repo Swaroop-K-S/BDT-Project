@@ -3,6 +3,7 @@ annotated-doc==0.0.7
 annotated-types==0.8.0
 anyio==4.16.0
 attrs==26.1.0
+beautifulsoup4==4.15.0
 certifi==2026.11.20
 charset-normalizer==3.5.3
 click==8.5.1
@@ -46,6 +47,7 @@ referencing==0.37.0
 requests==2.34.2
 rpds-py==2026.9.1
 sentinels==1.1.1
+soupsieve==4.1.4
 starlette==1.10.0
 streamlit==1.67.0
 typing-inspection==0.4.5

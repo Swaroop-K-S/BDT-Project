@@ -92,6 +92,9 @@ class GridAsset(BaseModel):
         description="Topological criticality multiplier (1.0 = standard, >1.0 = critical hub).",
     )
     location: GeoPoint
+    operator: str | None = Field(default=None, max_length=64)
+    topology_source: str = Field(default="synthetic_bengaluru", max_length=64)
+    osm_id: str | None = Field(default=None, max_length=64)
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
     def to_mongo_doc(self) -> dict[str, Any]:

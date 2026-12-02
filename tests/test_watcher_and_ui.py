@@ -353,3 +353,126 @@ def test_dashboard_cold_start_uri_guard_and_pipeline_trigger(
     tdf = dashboard.load_asset_telemetry_df(mock_db, settings, sample_asset)
     assert not tdf.empty
     assert "load_kw" in tdf.columns and "oil_temp_c" in tdf.columns
+
+
+def test_scada_ui_bugfixes_connectivity_kpis_lookback_reset_and_stats(
+    mock_db: Any, settings: GridSettings
+) -> None:
+    from datetime import timedelta
+    import pandas as pd
+
+    from scripts.seed_topology import generate_hierarchical_topology
+    from src.db.connection import get_telemetry_collection
+    from src.ui import dashboard
+
+    # Bug 1: Live buttons enabled whenever MongoDB is reachable (even without MONGODB_URI)
+    assert dashboard.can_trigger_live_actions("Live MongoDB", live_reachable=True) is True
+    assert dashboard.can_trigger_live_actions("Live MongoDB", live_reachable=False) is False
+    assert dashboard.can_trigger_live_actions("In-Memory Demo", live_reachable=False) is True
+
+    # Bug 2: Bengaluru substation coordinates spread cleanly across metro bounds
+    assets = generate_hierarchical_topology(seed=42)
+    lats = [a.location.coordinates[1] for a in assets]
+    lons = [a.location.coordinates[0] for a in assets]
+    assert min(lats) >= 12.80 and max(lats) <= 13.15
+    assert min(lons) >= 77.45 and max(lons) <= 77.75
+    assert (max(lats) - min(lats)) >= 0.08
+    assert (max(lons) - min(lons)) >= 0.08
+
+    # Bug 3: KPI separation between Critical/High Assets (Latest Window) and Open Incidents
+    risk_df = pd.DataFrame(
+        [
+            {"asset_id": "A1", "risk_level": "CRITICAL", "risk_score": 91.0, "max_utilization_pct": 115.0, "max_oil_temp_c": 96.0},
+            {"asset_id": "A2", "risk_level": "NORMAL", "risk_score": 20.0, "max_utilization_pct": 45.0, "max_oil_temp_c": 52.0},
+        ]
+    )
+    inc_df = pd.DataFrame(
+        [
+            {"incident_id": "I1", "status": "OPEN"},
+            {"incident_id": "I2", "status": "ESCALATED"},
+            {"incident_id": "I3", "status": "VERIFYING"},
+            {"incident_id": "I4", "status": "RESOLVED"},
+        ]
+    )
+    kpis = dashboard.compute_kpis(risk_df, inc_df)
+    assert kpis["critical_high_assets"] == 1
+    assert kpis["open_incidents"] == 3
+    assert kpis["escalated_incidents"] == 1
+    assert kpis["verifying_incidents"] == 1
+
+    # Bug 4: Drilldown lookback anchor eliminates multi-day gap artifacts and aligns oil/ambient
+    now = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+    t_coll = get_telemetry_collection(mock_db, settings)
+    t_coll.insert_many(
+        [
+            # Stale reading 3 days ago that MUST be excluded from 60-min lookback
+            {
+                "timestamp": now - timedelta(days=3),
+                "metadata": {"asset_id": "TX-GAP-01", "feeder_id": "F1", "substation_id": "S1", "zone_type": "industrial"},
+                "active_power_kw": 900.0,
+                "utilization_pct": 90.0,
+                "oil_temp_c": 88.0,
+                "ambient_temp_c": 34.0,
+                "voltage_pu": 0.96,
+                "power_factor": 0.89,
+            },
+            # Two fresh readings inside active lookback window (one missing ambient_temp_c)
+            {
+                "timestamp": now - timedelta(minutes=10),
+                "metadata": {"asset_id": "TX-GAP-01", "feeder_id": "F1", "substation_id": "S1", "zone_type": "industrial"},
+                "active_power_kw": 700.0,
+                "utilization_pct": 70.0,
+                "oil_temp_c": 72.0,
+                "voltage_pu": 1.00,
+                "power_factor": 0.94,
+            },
+            {
+                "timestamp": now,
+                "metadata": {"asset_id": "TX-GAP-01", "feeder_id": "F1", "substation_id": "S1", "zone_type": "industrial"},
+                "active_power_kw": 740.0,
+                "utilization_pct": 74.0,
+                "oil_temp_c": 75.5,
+                "ambient_temp_c": 32.0,
+                "voltage_pu": 0.99,
+                "power_factor": 0.93,
+            },
+        ]
+    )
+    tdf = dashboard.load_asset_telemetry_df(mock_db, settings, "TX-GAP-01", lookback_minutes=60)
+    assert len(tdf) == 2
+    assert tdf["ambient_temp_c"].notna().all()
+    assert tdf["power_factor"].notna().all()
+
+    # Bug 5 + ISA-101 Priority Tags + Zero-Emoji Guarantee + Reset + ntfy + collStats
+    assert dashboard.format_risk_badge("CRITICAL") == "[P1] CRITICAL"
+    assert dashboard.format_risk_badge("HIGH") == "[P2] HIGH"
+    assert dashboard.format_risk_badge("WATCH") == "[P3] WATCH"
+    assert dashboard.format_risk_badge("NORMAL") == "NORMAL"
+    assert dashboard.format_incident_badge("ESCALATED") == "ESCALATED [T2]"
+    assert dashboard.format_incident_badge("RESOLVED", auto_verified=True) == "RESOLVED [AUTO]"
+
+    # Strict ISA-101 zero-emoji guarantee across the entire dashboard source file
+    import re
+
+    dash_source = Path(dashboard.__file__).read_text(encoding="utf-8")
+    emoji_matches = re.findall(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", dash_source)
+    assert emoji_matches == [], f"Found forbidden emoji characters in dashboard.py: {emoji_matches}"
+
+    assert kpis["max_oil_temp_c"] == 96.0
+
+    reset_res = dashboard.reset_demo_state(mock_db, settings, fault_profile="normal", duration_minutes=15)
+    assert reset_res["ok"] is True
+    assert reset_res["assets_refreshed"] == 57
+
+    ntfy_res = dashboard.send_test_ntfy_alert(settings, live_push=False)
+    assert ntfy_res["delivered"] is True and ntfy_res["dry_run"] is True
+
+    coll_stats = dashboard.get_live_collection_stats(mock_db, settings)
+    assert coll_stats["telemetry"]["documents"] > 0
+    assert len(coll_stats["collections"]) == 5
+    assert "total_active_indexes" in coll_stats
+    assert "change_stream_status" in coll_stats
+
+    assert dashboard.load_benchmark_report_markdown() is not None
+    bench_json = dashboard.load_benchmark_report_json()
+    assert bench_json is not None and len(bench_json["index_benchmarks"]["comparisons"]) >= 4

@@ -139,6 +139,10 @@ def create_action_api_app(
     return app
 
 
+# Module-level ASGI app for `uvicorn src.alerts.action_api:app --host 0.0.0.0 --port 8000`
+app: FastAPI = create_action_api_app()
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run the FastAPI Incident Action Callback API (uvicorn) for ntfy push buttons."

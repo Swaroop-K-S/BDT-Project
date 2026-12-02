@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from functools import lru_cache
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import AliasChoices, Field, SecretStr, model_validator
@@ -12,12 +13,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from src.logging_utils import configure_logging, get_logger
 
+_ENV_FILE_PATH = Path(__file__).resolve().parents[1] / ".env"
+
 
 class GridSettings(BaseSettings):
     """Application settings loaded from environment variables or .env."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=str(_ENV_FILE_PATH),
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
@@ -90,6 +93,11 @@ class GridSettings(BaseSettings):
         default="grid_control_state",
         min_length=1,
         validation_alias=AliasChoices("GRID_CONTROL_STATE_COLLECTION", "CONTROL_STATE_COLLECTION"),
+    )
+    external_feeds_collection: str = Field(
+        default="external_grid_feeds",
+        min_length=1,
+        validation_alias=AliasChoices("GRID_EXTERNAL_FEEDS_COLLECTION", "EXTERNAL_FEEDS_COLLECTION"),
     )
 
     # Time Series configuration
@@ -335,6 +343,7 @@ class GridSettings(BaseSettings):
                 "grid_incidents": self.incidents_collection,
                 "oncall_contacts": self.oncall_collection,
                 "grid_control_state": self.control_state_collection,
+                "external_grid_feeds": self.external_feeds_collection,
             },
             "telegram_configured": bool(
                 self.telegram_bot_token and self.telegram_bot_token.get_secret_value().strip()

@@ -239,7 +239,10 @@ def test_fastapi_action_callback_api_auth_and_state_transitions(
 
     app = create_action_api_app(db=mock_db, settings=cfg)
 
-    # 1. Health endpoint
+    # 1. Module-level ASGI app (for `uvicorn src.alerts.action_api:app`) & health endpoint
+    from src.alerts import action_api as action_api_mod
+
+    assert action_api_mod.app is not None
     status_h, body_h = _asgi_request(app, "GET", "/health")
     assert status_h == 200 and body_h["status"] == "ok"
 

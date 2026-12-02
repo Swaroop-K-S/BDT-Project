@@ -1428,6 +1428,219 @@ def ingest_telemetry_batches(
     return stats
 
 
+_BESCOM_NOMINAL_MW = 4400.0
+_HYBRID_ZONE_SCALE = {
+    "industrial": 1.08,
+    "commercial": 0.98,
+    "residential": 0.92,
+}
+
+
+def compute_ieee_c5791_top_oil_temp(
+    ambient_c: float,
+    load_ratio: float,
+    *,
+    wind_speed_kmh: float = 8.0,
+    rated_top_oil_rise_c: float = 52.0,
+    loss_ratio: float = _OIL_LOSS_RATIO,
+    exponent: float = _OIL_EXPONENT,
+) -> float:
+    """Compute IEEE C57.91-inspired steady-state top-oil temperature with wind cooling.
+
+    Formula:
+        ``DeltaTheta_TO = DeltaTheta_TO_R * ((K^2 * R + 1) / (R + 1))^n * wind_factor``
+    where ``K`` is load utilization ratio, ``R`` is load-to-no-load loss ratio (5.0),
+    ``n`` is oil exponent (0.8), and higher wind speed slightly improves radiator cooling.
+    """
+    k = max(0.0, float(load_ratio))
+    thermal_factor = ((k * k * loss_ratio + 1.0) / (loss_ratio + 1.0)) ** exponent
+    # Modest convective cooling adjustment for wind speed (reference 8 km/h -> 1.00)
+    wind_factor = _clamp(1.0 - 0.008 * (float(wind_speed_kmh) - 8.0), 0.86, 1.08)
+    top_oil_rise = rated_top_oil_rise_c * thermal_factor * wind_factor
+    return round(float(ambient_c) + top_oil_rise, 2)
+
+
+def generate_hybrid_telemetry_tick(
+    assets: list[GridAsset],
+    *,
+    timestamp: datetime,
+    control_state: dict[str, Any],
+    external_context: Any,
+    fault_asset_ids: set[str] | None = None,
+    nominal_frequency_hz: float = 50.0,
+    rng: random.Random | None = None,
+) -> list[dict[str, Any]]:
+    """Generate one metaField-grouped telemetry tick driven by live BESCOM MW, frequency & weather.
+
+    Preserves dashboard ``Inject Fault`` (``overload_fault``) and ``Apply Mitigation``
+    (``crew_repair``) overrides cleanly on top of live external provenance.
+    """
+    gen = rng or random.Random()
+    ts = timestamp.astimezone(timezone.utc).replace(microsecond=0)
+    ist_hour = int((ts.hour + 5.5) % 24)
+    mode = str(control_state.get("scenario_mode", "normal"))
+    fault_ids = set(fault_asset_ids or set())
+
+    # Support both LiveGridFeedBundle (live_grid_feeds.py) and HybridExternalContext (live_feeds.py)
+    is_kptcl_bundle = hasattr(external_context, "kptcl")
+    if is_kptcl_bundle:
+        kptcl = external_context.kptcl
+        bescom_mw = float(kptcl.bescom_mw)
+        karnataka_mw = float(kptcl.state_demand_mw)
+        base_freq_hz = float(kptcl.grid_freq_hz or nominal_frequency_hz)
+        ui_deviation_mw = float(kptcl.ui_deviation_mw)
+        ncep_mw = float(kptcl.ncep_renewables_mw)
+        pavagada_mw = float(kptcl.pavagada_solar_mw)
+        feed_status = str(external_context.overall_status)
+        sldc_source = f"kptcl_sldc_{kptcl.status.lower()}"
+        weather_map = external_context.weather_by_substation or {}
+        default_ambient = float(external_context.avg_ambient_c)
+        default_wind = float(external_context.avg_wind_speed_kmh)
+        default_w_source = (
+            "open-meteo" if external_context.weather_status == "LIVE" else "open-meteo-cached" if external_context.weather_status == "CACHED" else "synthetic_fallback"
+        )
+        base_origin = "LIVE_KPTCL_HYBRID" if feed_status == "LIVE" else "CACHED_LIVE_FALLBACK"
+    else:
+        sldc = external_context.sldc
+        bescom_mw = float(sldc.bescom_mw)
+        karnataka_mw = float(sldc.karnataka_demand_mw)
+        base_freq_hz = float(sldc.grid_freq_hz or nominal_frequency_hz)
+        ui_deviation_mw = 0.0
+        ncep_mw = 0.0
+        pavagada_mw = 0.0
+        feed_status = "LIVE" if external_context.is_live else "CACHED"
+        sldc_source = str(sldc.source)
+        weather_map = external_context.weather_by_substation or {}
+        default_ambient = float(external_context.avg_ambient_c)
+        default_wind = float(external_context.avg_wind_speed_kmh)
+        default_w_source = str(external_context.weather_source)
+        base_origin = "LIVE_HYBRID" if external_context.is_live else "SYNTHETIC_FALLBACK"
+
+    ui_pressure = _clamp(1.0 + (ui_deviation_mw / 4000.0), 0.92, 1.12)
+    demand_scale = _clamp((bescom_mw / _BESCOM_NOMINAL_MW) * ui_pressure, 0.55, 1.45)
+
+    raw_docs: list[dict[str, Any]] = []
+    for idx, asset in enumerate(assets):
+        is_faulted = asset.asset_id in fault_ids
+        has_oil = asset.asset_type in {AssetType.TRANSFORMER, AssetType.SUBSTATION}
+        zone = asset.zone_type.value
+        sub_weather = weather_map.get(asset.substation_id)
+        if sub_weather is not None:
+            ambient_c = round(float(sub_weather.temperature_c), 2)
+            wind_kmh = round(float(sub_weather.wind_speed_kmh), 1)
+            humidity_pct = round(float(sub_weather.relative_humidity_pct), 1)
+            if hasattr(sub_weather, "source"):
+                ambient_source = str(sub_weather.source)
+            else:
+                ambient_source = (
+                    "open-meteo" if sub_weather.status == "LIVE" else "open-meteo-cached" if sub_weather.status == "CACHED" else "synthetic_fallback"
+                )
+        else:
+            ambient_c = round(default_ambient, 2)
+            wind_kmh = round(default_wind, 1)
+            humidity_pct = 55.0
+            ambient_source = default_w_source
+
+        if is_faulted:
+            util_pct = round(122.0 + gen.uniform(-3.0, 8.0), 2)
+            pf = round(0.84 + gen.uniform(-0.02, 0.02), 3)
+            v_pu = round(0.905 + gen.uniform(-0.012, 0.008), 4)
+            freq_hz = round(base_freq_hz - 0.12 + gen.uniform(-0.02, 0.02), 4)
+            ieee_oil = compute_ieee_c5791_top_oil_temp(
+                ambient_c,
+                util_pct / 100.0,
+                wind_speed_kmh=wind_kmh,
+                rated_top_oil_rise_c=56.0,
+            )
+            oil_c = round(max(ieee_oil, asset.max_oil_temp_c + 8.5) + gen.uniform(-0.8, 2.0), 2) if has_oil else None
+            event_flag = EventFlag.VOLTAGE_SAG.value
+            breaker_status = BreakerState.CLOSED.value
+            if asset.asset_type == AssetType.TRANSFORMER and util_pct >= 126.0:
+                event_flag = EventFlag.BREAKER_TRIP.value
+                breaker_status = BreakerState.TRIPPED.value
+            thd_pct = round(6.8 + gen.uniform(0.0, 1.5), 2)
+            data_origin = "LIVE_FAULT_INJECTED"
+        else:
+            zone_diurnal = _ZONE_PROFILES.get(zone, _ZONE_PROFILES["residential"])[ist_hour]
+            zone_mult = _HYBRID_ZONE_SCALE.get(zone, 1.0)
+            diversity = 0.88 + ((idx * 7) % 13) * 0.015
+            mitigation_factor = 0.78 if mode == "crew_repair" else 1.0
+            # Keep healthy live hybrid operation realistic and below watch/alarm thresholds
+            raw_util = 64.0 * demand_scale * (0.65 + 0.55 * zone_diurnal) * zone_mult * diversity * mitigation_factor
+            util_pct = round(_clamp(raw_util + gen.uniform(-2.0, 2.0), 22.0, 74.0), 2)
+            pf = round(_clamp(_ZONE_BASE_PF.get(zone, 0.94) + gen.uniform(-0.015, 0.015), 0.87, 0.99), 3)
+            v_pu = round(_clamp(1.015 - 0.032 * (util_pct / 100.0) + gen.uniform(-0.006, 0.006), 0.96, 1.03), 4)
+            freq_hz = round(base_freq_hz + gen.uniform(-0.012, 0.012), 4)
+            if has_oil:
+                oil_c = compute_ieee_c5791_top_oil_temp(
+                    ambient_c,
+                    util_pct / 100.0,
+                    wind_speed_kmh=wind_kmh,
+                    rated_top_oil_rise_c=50.0,
+                )
+            else:
+                oil_c = None
+            event_flag = EventFlag.NONE.value
+            breaker_status = BreakerState.CLOSED.value
+            thd_pct = round(_clamp(_ZONE_BASE_THD.get(zone, 2.8) * 0.65 + gen.uniform(-0.3, 0.3), 1.0, 5.2), 2)
+            data_origin = base_origin
+
+        apparent_kva = asset.rated_kva * (util_pct / 100.0)
+        active_kw = round(apparent_kva * pf, 2)
+        reactive_kvar = round(apparent_kva * math.sqrt(max(0.0, 1.0 - pf * pf)), 2)
+        current_a = round(asset.max_current_a * (util_pct / 100.0), 2)
+        voltage_v = round(
+            (LV_NOMINAL_V if asset.asset_type == AssetType.TRANSFORMER else asset.voltage_kv * 1000.0) * v_pu,
+            2,
+        )
+
+        raw_docs.append(
+            {
+                "timestamp": ts,
+                "metadata": {
+                    "asset_id": asset.asset_id,
+                    "feeder_id": asset.feeder_id,
+                    "substation_id": asset.substation_id,
+                    "zone_type": zone,
+                },
+                "voltage_v": voltage_v,
+                "voltage_pu": v_pu,
+                "current_a": current_a,
+                "active_power_kw": active_kw,
+                "reactive_power_kvar": reactive_kvar,
+                "load_mw": round(active_kw / 1000.0, 4),
+                "power_factor": pf,
+                "utilization_pct": util_pct,
+                "oil_temp_c": oil_c,
+                "ambient_temp_c": ambient_c,
+                "wind_speed_kmh": wind_kmh,
+                "relative_humidity_pct": humidity_pct,
+                "frequency_hz": freq_hz,
+                "thd_pct": thd_pct,
+                "breaker_status": breaker_status,
+                "event_flag": event_flag,
+                "data_origin": data_origin,
+                "external_context": {
+                    "bescom_mw": round(bescom_mw, 1),
+                    "state_demand_mw": round(karnataka_mw, 1),
+                    "grid_freq_hz": round(base_freq_hz, 3),
+                    "ui_deviation_mw": round(ui_deviation_mw, 1),
+                    "ambient_temp_c": ambient_c,
+                    "ncep_renewables_mw": round(ncep_mw, 1),
+                    "pavagada_solar_mw": round(pavagada_mw, 1),
+                    "feed_status": feed_status,
+                },
+                "bescom_mw": round(bescom_mw, 1),
+                "karnataka_demand_mw": round(karnataka_mw, 1),
+                "grid_freq_hz": round(base_freq_hz, 3),
+                "ambient_source": ambient_source,
+                "sldc_source": sldc_source,
+            }
+        )
+
+    return group_batch_by_metafield(raw_docs)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Generate realistic power grid telemetry and bulk-load it into grid_telemetry."

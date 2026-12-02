@@ -39,7 +39,19 @@ from src.db.connection import (
     get_telemetry_collection,
     get_topology_collection,
 )
-from src.ingest.simulator import group_batch_by_metafield
+from src.ingest.live_feeds import (
+    HybridExternalContext,
+    KptclSldcClient,
+    OpenMeteoWeatherClient,
+    fetch_live_hybrid_context,
+)
+from src.ingest.live_grid_feeds import (
+    KptclSldcCollector,
+    LiveGridFeedBundle,
+    OpenMeteoWeatherCollector,
+    collect_live_grid_feeds,
+)
+from src.ingest.simulator import generate_hybrid_telemetry_tick, group_batch_by_metafield
 from src.logging_utils import configure_logging, get_logger
 from src.models import AssetType, BreakerState, EventFlag, GridAsset, GridControlState
 from src.risk.risk_runner import run_risk_pipeline
@@ -47,6 +59,7 @@ from src.risk.risk_runner import run_risk_pipeline
 logger = get_logger(__name__)
 
 LiveScenarioMode = Literal["normal", "overload_fault", "crew_repair"]
+RealtimeMode = Literal["live_hybrid", "synthetic"]
 CONTROL_STATE_ID = "live_sim"
 
 
@@ -233,6 +246,13 @@ def run_realtime_cycle(
     settings: GridSettings | None = None,
     tick_time: datetime | None = None,
     window_minutes: int = 1,
+    mode: RealtimeMode = "live_hybrid",
+    external_context: LiveGridFeedBundle | HybridExternalContext | None = None,
+    kptcl_collector: KptclSldcCollector | None = None,
+    weather_collector: OpenMeteoWeatherCollector | None = None,
+    weather_client: OpenMeteoWeatherClient | None = None,
+    sldc_client: KptclSldcClient | None = None,
+    offline_only: bool | None = None,
     dispatcher: TelegramAlertDispatcher | None = None,
     notifier_dispatcher: CompositeAlertDispatcher | None = None,
     rng: random.Random | None = None,
@@ -242,14 +262,58 @@ def run_realtime_cycle(
     ts = (tick_time or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
     control_state = get_control_state(db, cfg)
 
-    # 1. Stream live telemetry tick grouped by metaField
-    batch = generate_live_telemetry_tick(
-        assets,
-        timestamp=ts,
-        control_state=control_state,
-        nominal_frequency_hz=cfg.nominal_frequency_hz,
-        rng=rng,
-    )
+    # 1. Stream live telemetry tick grouped by metaField (live_hybrid or synthetic)
+    hybrid_ctx: LiveGridFeedBundle | HybridExternalContext | None = None
+    if mode == "live_hybrid":
+        if external_context is not None:
+            hybrid_ctx = external_context
+        elif weather_client is not None or sldc_client is not None:
+            hybrid_ctx = fetch_live_hybrid_context(
+                db,
+                assets,
+                settings=cfg,
+                weather_client=weather_client,
+                sldc_client=sldc_client,
+                now=ts,
+                offline_only=bool(offline_only),
+            )
+        else:
+            effective_offline = (
+                offline_only
+                if offline_only is not None
+                else (
+                    kptcl_collector is None
+                    and weather_collector is None
+                    and type(db).__module__.startswith("mongomock")
+                )
+            )
+            hybrid_ctx = collect_live_grid_feeds(
+                db,
+                assets,
+                settings=cfg,
+                kptcl_collector=kptcl_collector,
+                weather_collector=weather_collector,
+                now=ts,
+                offline_only=effective_offline,
+            )
+        fault_ids = _select_fault_asset_ids(assets, control_state)
+        batch = generate_hybrid_telemetry_tick(
+            assets,
+            timestamp=ts,
+            control_state=control_state,
+            external_context=hybrid_ctx,
+            fault_asset_ids=fault_ids,
+            nominal_frequency_hz=cfg.nominal_frequency_hz,
+            rng=rng,
+        )
+    else:
+        batch = generate_live_telemetry_tick(
+            assets,
+            timestamp=ts,
+            control_state=control_state,
+            nominal_frequency_hz=cfg.nominal_frequency_hz,
+            rng=rng,
+        )
     get_telemetry_collection(db=db, settings=cfg).insert_many(batch, ordered=False)
 
     # 2. Run rolling risk assessment (deferring resolution to hysteresis verifier)
@@ -292,19 +356,51 @@ def run_realtime_cycle(
         on_transition=_on_verify_transition if (dispatcher or notifier_dispatcher) else None,
     )
 
-    cycle_report = {
+    origins: dict[str, int] = {}
+    for d in batch:
+        origin = str(d.get("data_origin", "SYNTHETIC"))
+        origins[origin] = origins.get(origin, 0) + 1
+
+    cycle_report: dict[str, Any] = {
         "timestamp": ts.isoformat(),
+        "mode": mode,
         "scenario_mode": control_state.get("scenario_mode", "normal"),
         "target_feeder_id": control_state.get("target_feeder_id"),
         "telemetry_ingested": len(batch),
+        "data_origins": origins,
         "risk_level_counts": risk_summary["risk_level_counts"],
         "new_open_alerts_dispatched": new_open_dispatched,
         "verification": verify_summary,
     }
+    if hybrid_ctx is not None:
+        if hasattr(hybrid_ctx, "kptcl"):
+            k = hybrid_ctx.kptcl
+            cycle_report["external_feeds"] = {
+                "state_demand_mw": k.state_demand_mw,
+                "bescom_mw": k.bescom_mw,
+                "ncep_renewables_mw": k.ncep_renewables_mw,
+                "pavagada_solar_mw": k.pavagada_solar_mw,
+                "grid_freq_hz": k.grid_freq_hz,
+                "ui_deviation_mw": k.ui_deviation_mw,
+                "feed_status": hybrid_ctx.overall_status,
+                "avg_ambient_c": hybrid_ctx.avg_ambient_c,
+                "weather_status": hybrid_ctx.weather_status,
+            }
+        else:
+            cycle_report["external_feeds"] = {
+                "bescom_mw": hybrid_ctx.sldc.bescom_mw,
+                "karnataka_demand_mw": hybrid_ctx.sldc.karnataka_demand_mw,
+                "grid_freq_hz": hybrid_ctx.sldc.grid_freq_hz,
+                "sldc_source": hybrid_ctx.sldc.source,
+                "avg_ambient_c": hybrid_ctx.avg_ambient_c,
+                "weather_source": hybrid_ctx.weather_source,
+            }
     logger.info(
         "Real-time closed-loop cycle completed",
         extra={
+            "mode": mode,
             "scenario_mode": cycle_report["scenario_mode"],
+            "data_origins": origins,
             "risk_level_counts": cycle_report["risk_level_counts"],
             "auto_resolved": verify_summary["auto_resolved_count"],
             "escalated": verify_summary["escalated_count"],
@@ -334,6 +430,17 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Stop after N cycles (omit to run continuously until Ctrl+C).",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["live_hybrid", "synthetic"],
+        default="live_hybrid",
+        help="Telemetry generation mode: live_hybrid (BESCOM/KPTCL + Open-Meteo + IEEE C57.91) or synthetic.",
+    )
+    parser.add_argument(
+        "--offline-only",
+        action="store_true",
+        help="Skip live external HTTP calls in live_hybrid mode and use cached/fallback feeds.",
     )
     parser.add_argument(
         "--scenario",
@@ -414,6 +521,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         rng = random.Random(args.seed)
+        weather_client = OpenMeteoWeatherClient(offline_only=args.offline_only or args.in_memory)
+        sldc_client = KptclSldcClient(offline_only=args.offline_only or args.in_memory)
         cycles_run = 0
         last_report: dict[str, Any] = {}
 
@@ -423,6 +532,10 @@ def main(argv: list[str] | None = None) -> int:
                 assets,
                 settings=settings,
                 window_minutes=args.window_minutes,
+                mode=args.mode,
+                weather_client=weather_client,
+                sldc_client=sldc_client,
+                offline_only=args.offline_only or args.in_memory,
                 dispatcher=dispatcher,
                 notifier_dispatcher=notifier_dispatcher,
                 rng=rng,

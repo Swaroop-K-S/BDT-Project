@@ -7,6 +7,7 @@ import json
 import math
 import random
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from pymongo import ReplaceOne
@@ -26,13 +27,13 @@ from src.models import AssetType, GeoPoint, GridAsset, OnCallContact, ZoneType
 
 logger = get_logger(__name__)
 
-# Zone engineering profiles: (code, base_lon, base_lat, sub_kva, f33_kva, f11_kva, tx_kva_choices, max_oil_temp)
+# Zone engineering profiles: Bengaluru metro substation clusters (NW Peenya, E/SE CBD-Koramangala, S Jayanagar)
 _ZONE_PROFILES: dict[ZoneType, dict[str, Any]] = {
     ZoneType.INDUSTRIAL: {
         "code": "IND",
-        "label": "Industrial Corridor",
-        "base_lon": 77.5946,
-        "base_lat": 12.9716,
+        "label": "Peenya Industrial Corridor",
+        "base_lon": 77.5190,
+        "base_lat": 13.0285,
         "substation_kva": 40_000.0,
         "feeder_33kv_kva": 18_000.0,
         "feeder_11kv_kva": 6_000.0,
@@ -44,9 +45,9 @@ _ZONE_PROFILES: dict[ZoneType, dict[str, Any]] = {
     },
     ZoneType.COMMERCIAL: {
         "code": "COM",
-        "label": "Commercial Business District",
-        "base_lon": 77.6412,
-        "base_lat": 12.9352,
+        "label": "CBD–Koramangala Business District",
+        "base_lon": 77.6380,
+        "base_lat": 12.9560,
         "substation_kva": 30_000.0,
         "feeder_33kv_kva": 14_000.0,
         "feeder_11kv_kva": 4_500.0,
@@ -58,9 +59,9 @@ _ZONE_PROFILES: dict[ZoneType, dict[str, Any]] = {
     },
     ZoneType.RESIDENTIAL: {
         "code": "RES",
-        "label": "Residential Metro Sector",
-        "base_lon": 77.5500,
-        "base_lat": 13.0200,
+        "label": "Jayanagar Residential Metro Sector",
+        "base_lon": 77.5830,
+        "base_lat": 12.9120,
         "substation_kva": 20_000.0,
         "feeder_33kv_kva": 10_000.0,
         "feeder_11kv_kva": 3_200.0,
@@ -104,8 +105,8 @@ def generate_hierarchical_topology(
         for s_idx in range(1, substations_per_zone + 1):
             sub_id = f"SUB-{code}-{s_idx:02d}"
             sub_bus_feeder = f"BUS-{code}-{s_idx:02d}"
-            sub_lon = round(base_lon + rng.uniform(-0.04, 0.04), 5)
-            sub_lat = round(base_lat + rng.uniform(-0.04, 0.04), 5)
+            sub_lon = round(base_lon + rng.uniform(-0.014, 0.014), 5)
+            sub_lat = round(base_lat + rng.uniform(-0.014, 0.014), 5)
             sub_kva = prof["substation_kva"]
 
             assets.append(
@@ -130,8 +131,8 @@ def generate_hierarchical_topology(
             for f33_idx in range(1, feeders_33kv_per_sub + 1):
                 f33_id = f"FDR33-{code}-{s_idx:02d}-{f33_idx:02d}"
                 f33_kva = prof["feeder_33kv_kva"]
-                f33_lon = round(sub_lon + rng.uniform(-0.03, 0.03), 5)
-                f33_lat = round(sub_lat + rng.uniform(-0.03, 0.03), 5)
+                f33_lon = round(sub_lon + rng.uniform(-0.018, 0.018), 5)
+                f33_lat = round(sub_lat + rng.uniform(-0.018, 0.018), 5)
 
                 assets.append(
                     GridAsset(
@@ -155,8 +156,8 @@ def generate_hierarchical_topology(
                 for f11_idx in range(1, feeders_11kv_per_33kv + 1):
                     f11_id = f"FDR11-{code}-{s_idx:02d}-{f33_idx:02d}-{f11_idx:02d}"
                     f11_kva = prof["feeder_11kv_kva"]
-                    f11_lon = round(f33_lon + rng.uniform(-0.02, 0.02), 5)
-                    f11_lat = round(f33_lat + rng.uniform(-0.02, 0.02), 5)
+                    f11_lon = round(f33_lon + rng.uniform(-0.014, 0.014), 5)
+                    f11_lat = round(f33_lat + rng.uniform(-0.014, 0.014), 5)
 
                     assets.append(
                         GridAsset(
@@ -180,8 +181,8 @@ def generate_hierarchical_topology(
                     for tx_idx in range(1, transformers_per_11kv + 1):
                         tx_id = f"TX-{code}-{s_idx:02d}-{f33_idx:02d}{f11_idx:02d}-{tx_idx:02d}"
                         tx_kva = float(rng.choice(prof["transformer_kva_choices"]))
-                        tx_lon = round(f11_lon + rng.uniform(-0.015, 0.015), 5)
-                        tx_lat = round(f11_lat + rng.uniform(-0.015, 0.015), 5)
+                        tx_lon = round(f11_lon + rng.uniform(-0.010, 0.010), 5)
+                        tx_lat = round(f11_lat + rng.uniform(-0.010, 0.010), 5)
                         # LV side (0.415 kV) rated current for distribution transformers
                         tx_max_current = _rated_three_phase_current_a(tx_kva, 0.415)
 
@@ -376,6 +377,28 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--transformers-per-feeder", type=int, default=3, help="Distribution transformers per 11kV feeder.")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed.")
     parser.add_argument(
+        "--real-osm",
+        action="store_true",
+        help="Seed real Bengaluru KPTCL/BESCOM substations from OpenStreetMap Overpass (with local cache fallback).",
+    )
+    parser.add_argument(
+        "--osm-cache-path",
+        type=Path,
+        default=None,
+        help="Optional path to cached Bengaluru OSM substations JSON.",
+    )
+    parser.add_argument(
+        "--max-substations",
+        type=int,
+        default=6,
+        help="Maximum real OSM substations to anchor when --real-osm is set (default: 6).",
+    )
+    parser.add_argument(
+        "--offline-only",
+        action="store_true",
+        help="When --real-osm is set, use cached OSM JSON without querying Overpass online.",
+    )
+    parser.add_argument(
         "--init-collections",
         action="store_true",
         help="Ensure MongoDB collections and indexes exist before seeding.",
@@ -407,13 +430,36 @@ def main(argv: list[str] | None = None) -> int:
         log_format=args.log_format or settings.log_format,
     )
 
-    assets = generate_hierarchical_topology(
-        substations_per_zone=args.substations_per_zone,
-        feeders_33kv_per_sub=args.feeders_33kv,
-        feeders_11kv_per_33kv=args.feeders_11kv,
-        transformers_per_11kv=args.transformers_per_feeder,
-        seed=args.seed,
-    )
+    osm_source = "synthetic_bengaluru"
+    if args.real_osm:
+        from src.ingest.osm_topology import (
+            DEFAULT_OSM_CACHE_PATH,
+            build_osm_hierarchical_topology,
+            fetch_osm_bengaluru_substations,
+        )
+
+        cache_path = args.osm_cache_path or DEFAULT_OSM_CACHE_PATH
+        subs, osm_source = fetch_osm_bengaluru_substations(
+            cache_path=cache_path,
+            offline_only=args.offline_only,
+        )
+        assets = build_osm_hierarchical_topology(
+            subs,
+            max_substations=args.max_substations,
+            feeders_33kv_per_sub=max(1, min(args.feeders_33kv, 2)),
+            feeders_11kv_per_33kv=args.feeders_11kv,
+            transformers_per_11kv=args.transformers_per_feeder,
+            seed=args.seed,
+            topology_source="osm_bengaluru",
+        )
+    else:
+        assets = generate_hierarchical_topology(
+            substations_per_zone=args.substations_per_zone,
+            feeders_33kv_per_sub=args.feeders_33kv,
+            feeders_11kv_per_33kv=args.feeders_11kv,
+            transformers_per_11kv=args.transformers_per_feeder,
+            seed=args.seed,
+        )
 
     if args.dry_run:
         summary = {
@@ -440,7 +486,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             db = get_database(settings)
 
-        output: dict[str, Any] = {}
+        output: dict[str, Any] = {"topology_source": osm_source}
         if args.init_collections:
             output["collections"] = initialize_collections(db, settings)
         output["seed"] = seed_topology(db, assets, settings)

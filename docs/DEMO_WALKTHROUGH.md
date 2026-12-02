@@ -1,143 +1,101 @@
-# 5-Minute Live Demo Walkthrough — Grid Risk Engine (MongoDB)
+# 3-Minute Live Evaluation Walkthrough — Grid Risk Engine (MongoDB)
 
-Use this runbook to present the **Grid Risk Engine** live in **5 minutes**: starting from a healthy baseline grid, injecting a cascading heatwave/overload event, computing idempotent MongoDB risk snapshots, triggering real-time Change Stream alerts & operator incident acknowledgement, and closing with control-room visualizations and 500k-record Big Data benchmark proof.
+Present the **Large-Scale Energy and Power Grid Data Processing and Risk Assessment using MongoDB** ADMS / SCADA Control Room live in **3 minutes**: walking from a quiet ISA-101 baseline grid through real-time fault injection, native mobile push alerting (`ntfy` + optional SMTP Email / Telegram), **failed-fix Tier-2 escalation** (`VERIFYING -> ESCALATED [T2]`), real mitigation with **auto-verified recovery** (`RESOLVED [AUTO]`), and live MongoDB `collStats` + 500k-record `COLLSCAN -> IXSCAN` benchmark proof.
 
 ---
 
-## Pre-Flight Setup (Do 2 Minutes Before Presenting)
+## Pre-Flight Setup (2 Minutes Before Evaluation)
 
-Open **three PowerShell terminals** in the project root with the virtual environment activated (`.venv\Scripts\Activate.ps1`):
+### Option A: One-Click Windows Launcher (Recommended)
+Run from the repository root in PowerShell:
 
 ```powershell
-# 1. Start MongoDB 7.0 replica set (rs0) and verify connectivity
-docker compose up -d
-python -m src.db.connection --ping
-
-# 2. Initialize Time Series + standard collections and secondary/compound indexes
-python -m src.db.collections --init --list-indexes
+.\scripts\start_demo.ps1
 ```
 
-- **Terminal 1 (Live Alert Watcher)** — start before Minute 1:
-  ```powershell
-  python -m src.alerts.watcher --collection risk_snapshots --checkpoint-path .data/change_stream_token.json --reset-token
-  ```
-  > **Standalone `mongod` fallback** (if Docker replica set is unavailable): add `--poll-fallback` to the command above.
-- **Terminal 2 (Streamlit Control Room)** — start and keep open in a browser tab:
-  ```powershell
-  streamlit run src/ui/dashboard.py
-  ```
-- **Terminal 3 (Driver Terminal)** — run all demo commands below here.
+This script automatically:
+1. Starts Docker MongoDB replica set (`docker compose up -d`) and verifies `python -m src.db.connection --ping`.
+2. Seeds 57 Bengaluru grid assets and Tier-1/Tier-2 `oncall_contacts` via `scripts/seed_topology.py` if collections are empty.
+3. Opens 4 clearly titled PowerShell windows:
+   - **`[1/4] Grid Risk - Action API (:8000)`** — `uvicorn src.alerts.action_api:app --host 0.0.0.0 --port 8000`
+   - **`[2/4] Grid Risk - Change Stream Watcher`** — `python -m src.alerts.watcher --collection grid_incidents --poll-fallback`
+   - **`[3/4] Grid Risk - Real-Time Streamer & Verifier`** — `python -m scripts.run_realtime --interval-seconds 5 --window-minutes 1`
+   - **`[4/4] Grid Risk - SCADA Control Room (:8501)`** — `streamlit run src/ui/dashboard.py --server.port 8501`
+
+*(Pass `-DryRun` for zero-network Console alerting, or `-SkipDocker` when using local standalone MongoDB / Atlas.)*
+
+### Optional: Mobile Push Setup (`ntfy` — 30 Seconds)
+1. Install **ntfy** on iOS/Android and subscribe to `NTFY_TIER1_TOPIC` (Field Engineer) and `NTFY_TIER2_TOPIC` (Control Room Manager) from `.env`.
+2. Set `NTFY_ENABLED=true` in `.env` (and optionally configure `SMTP_HOST`/`SMTP_USER`/`SMTP_PASSWORD` for Tier-2 email escalations, or `TELEGRAM_BOT_TOKEN` for Telegram inline actions).
+3. To allow phone taps (`Acknowledge`, `Mark Fix Applied`) over Wi-Fi/cellular, expose port `8000` via a tunnel (e.g., `cloudflared tunnel --url http://localhost:8000`) and set `ACTION_API_BASE_URL` in `.env`.
+
+### Clean Baseline Reset Before Starting
+Open **http://localhost:8501**, expand **Reset Demo Baseline** in the sidebar, check **Confirm baseline reset**, and click **Reset Demo Baseline**. Toggle **Live Auto-Refresh** (`5s`) in the sidebar so telemetry updates flow live during the presentation.
 
 ---
 
-## Minute 0:00 – 1:00 | Normal Baseline Grid
+## Minute 0:00 - 0:45 | Baseline Bengaluru Grid & Push Verification
 
-**Goal:** Show hierarchical topology seeding, Time Series ingestion under normal load, and a clean green fleet.
+**Goal:** Show the ISA-101 quiet-normal control room design, Bengaluru spatial topology, and live MongoDB Time Series ingestion.
 
-```powershell
-# Seed 57 hierarchical grid assets across industrial, commercial & residential zones (idempotent)
-python -m scripts.seed_topology --init-collections --verify-idempotency
-
-# Run an end-to-end normal baseline window (init -> seed -> normal telemetry -> $merge risk agg -> incidents)
-python -m scripts.run_pipeline --duration-minutes 30 --interval-seconds 60 --fault-profile normal --verify-idempotency
-```
-
-**What to point out:**
-1. `seed_topology` creates **3 substations, 18 feeders (33kV/11kV), and 36 transformers** (`57` assets total) and confirms zero duplicates on re-run (`--verify-idempotency`).
-2. `grid_telemetry` is a native MongoDB **Time Series** collection (`timeField="timestamp"`, `metaField="metadata"`, `granularity="minutes"`).
-3. Switch briefly to **Terminal 2 (Streamlit Dashboard)**: KPI cards show `0` active `CRITICAL`/`HIGH` alerts and low fleet risk. (If you opened the dashboard before seeding, point out the clean cold-start setup banner.)
+1. **Top ADMS Header & `L1 // SYSTEM OVERVIEW`**:
+   - Point out the top bar showing `SYSTEM NORMAL`, active Operator ID, and Last MongoDB Sync UTC timestamp.
+   - Walk through the 6 bordered KPI cards with explicit operating thresholds (`Monitored Grid Assets`, `Assets in P1/P2 Risk`, `Open Alarm Queue`, `Peak Feeder Util %` vs. `85.0%` warning reference, `Max Oil Temp` vs. `85.0 C` limit, `Fleet Risk Index`).
+   - Hover over assets on the **Geospatial Substation & Feeder Risk Map (Bengaluru)** (`carto-darkmatter`) showing quiet slate markers distributed across Peenya Industrial, CBD-Koramangala Commercial, and Jayanagar Residential zones.
+2. **`L3 // ALARM LEDGER & VERIFICATION` (Optional 10-Second Push Test)**:
+   - Click **Send Test Phone Alert (ntfy)** in the Mobile Push Verification panel to confirm live phone delivery before injecting a fault.
 
 ---
 
-## Minute 1:00 – 2:15 | Inject Cascading Overload & Heatwave Scenario
+## Minute 0:45 - 1:30 | Overload Fault Injection & Multi-Channel Alert
 
-**Goal:** Inject realistic evening peak + heatwave stress across feeders and transformers at high throughput.
+**Goal:** Trigger a cascading feeder overload and inspect explainable root-cause diagnostics + real-time phone push alerting.
 
-```powershell
-# High-volume evening peak heatwave simulation (unordered bulk_write with retries + cascading feeder stress)
-python -m src.ingest.simulator --records 25000 --days 2 --interval-sec 60 --batch-size 5000 --scenario evening_peak_heatwave --stress-feeders 2
-```
-
-*(Alternative 5-second burst if you want immediate extreme storm breaker trips in the last 30 minutes:)*
-```powershell
-python -m scripts.run_pipeline --mode end-to-end --duration-minutes 30 --interval-seconds 60 --fault-profile extreme_storm
-```
-
-**What to point out:**
-1. Highlight the structured JSON output: **25,000 telemetry readings** ingested via unordered `bulk_write` at tens of thousands of `docs/sec`, with `event_counts` showing injected `OVERLOAD`, `THERMAL_WARNING`, `VOLTAGE_SAG`, and `BREAKER_TRIP` events on the stressed 11kV feeders.
-2. Mention resilience built into `BulkTelemetryLoader`: transient errors retry with exponential backoff + jitter, while non-retryable documents route to a JSONL dead-letter queue (`--dead-letter-path`).
+1. **`L1 // SYSTEM OVERVIEW` -> Fault & Mitigation Dispatch**:
+   - Select a feeder (e.g., `FDR11-IND-01-01-01`) and click **Inject Fault**.
+   - Observe immediate ISA-101 visual transition:
+     - Top status pill switches to **`CRITICAL ALERT - N ASSETS`** (`#DC2626`).
+     - Affected Bengaluru markers turn `[P1] CRITICAL` (`#DC2626`) / `[P2] HIGH` (`#EA580C`) while healthy assets remain visually quiet (`#64748B`).
+     - **Watcher Window (`[2/4]`) & Phone**: MongoDB Change Streams capture the `OPEN` alarm on `grid_incidents` and dispatch an urgent Tier-1 `ntfy` push notification with `Acknowledge` and `Mark Fix Applied` HTTP POST action buttons.
+2. **`L2 // FEEDER & ASSET DIAGNOSTICS`**:
+   - Select the top `[P1] CRITICAL` transformer.
+   - Highlight the **Equipment Faceplate**, the **Explainable Risk Sub-Score Breakdown** (`Load Utilization`, `Thermal Stress`, `Power Quality / Faults`), the **Operator Action Directive**, and the 3 gap-free synchronized time-series charts (`Active Load (kW)`, `Oil & Ambient Temperature (C)`, and `Voltage (p.u.) & Power Factor` against dashed limit bands).
 
 ---
 
-## Minute 2:15 – 3:15 | Risk Scoring & Idempotent MongoDB Aggregation
+## Minute 1:30 - 2:15 | Failed-Fix Escalation (`VERIFYING -> ESCALATED [T2]`)
 
-**Goal:** Prove that heavy analytics execute inside MongoDB using native aggregation pipelines (`$setWindowFields`, `$lookup`, `$merge`) without corrupting state on re-runs.
+**Goal:** Demonstrate closed-loop telemetry verification catching a premature repair claim.
 
-```powershell
-# Execute $setWindowFields rolling-average/slope + $lookup + $merge risk assessment and verify idempotency
-python -m scripts.run_pipeline --mode assess-only --window-minutes 90 --rolling-minutes 15 --as-of latest --top 8 --verify-idempotency
-```
-
-*(Optional 10-second deep dive into the 5-factor formula in `src/risk/scoring.py`:)*
-```powershell
-python -m src.risk.scoring --avg-util 88 --max-util 108 --voltage-dev 0.07 --freq-dev 0.14 --max-temp 99 --thermal-limit 95 --trips 1 --criticality 1.3
-```
-
-**What to point out:**
-1. Look at the console leaderboard: stressed transformers/feeders jump to `HIGH` and `CRITICAL` (`risk_score` up to `100.0`) with explicit `load_utilization_ratio`, `thermal_stress_index`, `power_quality_penalty`, human-readable `triggered_reasons`, and concrete `recommended_action` (e.g., load transfer / cooling inspection).
-2. Point out the **Idempotency check**: `passed=True` — re-running on the same `window_end` replaces snapshots via `$merge` on `{asset_id, window_end}` with **zero duplicate snapshots or incidents**.
+1. **Mark Fix Applied Without Mitigating the Fault**:
+   - Tap **Acknowledge** and **Mark Fix Applied** on the `ntfy` phone notification (invoking `POST /incidents/{id}/ack` and `POST /incidents/{id}/mark-fixed` on FastAPI `:8000` with `X-Grid-Token`), **or** use the **Operator Response Panel** in **`L3 // ALARM LEDGER & VERIFICATION`**.
+   - The alarm transitions to **`VERIFYING`** rather than blindly closing as resolved.
+2. **Automatic Tier-2 Escalation**:
+   - Because the feeder remains in `overload_fault`, `src/alerts/verifier.py` sees risk stay `HIGH`/`CRITICAL` past `VERIFY_TIMEOUT_SECONDS` (`45s`).
+   - The alarm automatically escalates to **`ESCALATED [T2]`**, routing an urgent alert to the Tier-2 Control Room Manager (`ntfy` Tier-2 topic + optional SMTP Email audit log).
 
 ---
 
-## Minute 3:15 – 4:00 | Real-Time Change Stream Alert & Incident Lifecycle
+## Minute 2:15 - 3:00 | Mitigation, Auto-Verified Recovery & Big Data Proof
 
-**Goal:** Show operators receiving real-time alerts and acknowledging incidents without alert storms.
+**Goal:** Prove telemetry-verified closure and finish with live MongoDB Big Data performance evidence.
 
-1. **Switch to Terminal 1 (Watcher):**
-   - Point out the structured `HIGH` / `CRITICAL` alert records captured live from `risk_snapshots` via MongoDB Change Streams.
-   - Note that the watcher atomically saves its resume token to `.data/change_stream_token.json` and appends alerts to `reports/alerts_stream.jsonl`. Restarting the watcher resumes right where it left off (or resets cleanly with `--reset-token`).
-2. **Acknowledge an active incident in Terminal 3:**
-   Copy one `incident_id` printed by Terminal 1 (or the sample incident output from `scripts.run_pipeline --mode assess-only`):
-   ```powershell
-   # Acknowledge an OPEN incident as a control-room operator
-   python -m src.alerts.incident_manager --acknowledge <INCIDENT_ID> --operator lead-dispatch
-
-   # Re-run incident evaluation to prove ACKNOWLEDGED state is preserved (no duplicate OPEN alert)
-   python -m src.alerts.incident_manager
-   ```
-
-**What to point out:**
-- Deterministic incident IDs (`INC-<ASSET>-<DRIVER>-<YYYYMMDD>`) + `ReplaceOne(..., upsert=True)` keep `ACKNOWLEDGED` incidents acknowledged across pipeline re-runs and automatically transition them to `RESOLVED` once risk normalizes.
+1. **`L1 // SYSTEM OVERVIEW`**:
+   - Click **Apply Mitigation** (or **Restore Baseline**) on the Fault & Mitigation Dispatch bar.
+2. **`L3 // ALARM LEDGER & VERIFICATION`**:
+   - Watch Verification progress advance **`0/2 windows -> 1/2 windows -> 2/2 windows`** as risk drops below `45.0` across 2 consecutive windows (`VERIFY_CONSECUTIVE_WINDOWS=2`).
+   - The incident automatically transitions to **`RESOLVED [AUTO]`** (`auto_verified = True`), persists `verification_readings`, and dispatches a resolution confirmation push.
+3. **`L4 // MONGODB DATA ENGINE & BENCHMARKS`**:
+   - Show live MongoDB **`collStats` / `dbStats`** metrics (`Telemetry Docs`, `Raw Logical Size`, `Compressed Storage`, `Compression Ratio`, `Active Indexes`, and `Change Stream` mode).
+   - Walk through the interactive **`COLLSCAN` vs. `IXSCAN`** chart and rendered [reports/benchmark_report.md](../reports/benchmark_report.md):
+     - **500,000 telemetry documents** ingested in **21.25 s** (`23,535 docs/s` end-to-end, `41,416 docs/s` write-only).
+     - **Per-asset index (`idx_telemetry_asset_ts`)**: **93.2% fewer buckets examined** (`974 -> 66`).
+     - **Top-10 leaderboard (`idx_risk_window_score`)**: **97.1% fewer docs examined** (`342 -> 10`, eliminating `COLLSCAN` + `SORT`).
 
 ---
 
-## Minute 4:00 – 5:00 | Control-Room Dashboard & Big Data Benchmark Proof
+## Offline / No-Docker Fallback
 
-**Goal:** Tie operational visibility together with quantitative MongoDB Big Data performance evidence.
-
-1. **Switch to Terminal 2 (Streamlit Control Room — `src/ui/dashboard.py`):**
-   - Walk through the **KPI Strip** (`Monitored Assets`, `Active CRITICAL / HIGH`, `Peak Feeder Load %`, `Average Oil Temp`, `Fleet Mean Risk`).
-   - Use the **Cascading Sidebar Filters**: narrow by `zone_type` -> `substation_id` -> `feeder_id` -> `risk_level = CRITICAL, HIGH`.
-   - Select the top stressed transformer to inspect its **`triggered_reasons`**, **`recommended_action`**, **Active Power Load (`kW`) vs. 85%/100% Rated Capacity** chart (with `BREAKER_TRIP` markers), and **Oil Temp (`°C`) vs. `max_oil_temp_c`** chart.
-   - Show the sidebar **Run Risk Pipeline** button (safely gated on `MONGODB_URI` configuration) and operator incident acknowledgement controls.
-2. **Close with Big Data Benchmark Proof (`reports/benchmark_report.md`):**
-   Open [reports/benchmark_report.md](../reports/benchmark_report.md) (or run a fast live tier with `--record-counts 10000` if time permits):
-   ```powershell
-   # Quick live reproducibility check (~3 seconds)
-   python -m scripts.benchmarks.benchmark_ingest_agg --record-counts 10000 --batch-sizes 1000,5000 --explain-iterations 3 --output-md reports/benchmark_demo.md
-   ```
-   **Closing numbers from the full 500k run ([reports/benchmark_report.md](../reports/benchmark_report.md)):**
-   - **500,000 telemetry documents** ingested in **21.25 s** (`23,535 docs/s` end-to-end, `41,416 docs/s` write-only).
-   - **Time Series compression**: `9.3 MiB` logical -> **`6.3 MiB` compressed** across **`974` buckets** (`13.16 B/doc`).
-   - **Secondary/compound indexing (`explain("executionStats")`)**:
-     - Per-asset range lookup (`idx_telemetry_asset_ts`): **93.2% fewer buckets examined** (`974 -> 66`).
-     - Top-10 risk leaderboard (`idx_risk_window_score`): **97.1% fewer docs examined** (`342 -> 10`, eliminating `COLLSCAN` + in-memory `SORT`).
-
----
-
-## Emergency Fallback (No Docker / Offline Machine)
-
-If MongoDB is unavailable during the presentation, every core capability can still be demonstrated cleanly:
-- **Dashboard Demo Mode**: Open `streamlit run src/ui/dashboard.py` and switch the sidebar Data Source to **In-Memory Demo (Offline)** (or set `$env:GRID_UI_DEMO_ONLY = "1"`).
-- **Offline Pipeline & Benchmarks**: Append `--in-memory` to `scripts.run_pipeline` or `scripts.benchmarks.benchmark_ingest_agg`.
-- **Full Automated Verification**: Run `pytest -v -W error::DeprecationWarning` (all passing tests covering schema, simulation, modular risk engine, cascading risk, Change Stream resume tokens, benchmarks, sharding, and UI).
+If running without Docker or network access:
+- Launch `streamlit run src/ui/dashboard.py` and select **In-Memory Demo** in the sidebar (or set `$env:GRID_UI_DEMO_ONLY = "1"`). All four ISA-101 levels (`L1`-`L4`), Bengaluru map, dispatch controls, `ntfy` dry-run verification, and benchmark visualizations run locally.
+- Run `pytest -v -W error::DeprecationWarning` to verify all automated unit and integration tests.

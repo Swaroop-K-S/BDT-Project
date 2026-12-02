@@ -219,6 +219,22 @@ def build_collection_specs(settings: GridSettings | None = None) -> dict[str, An
                     },
                 ],
             },
+            cfg.external_feeds_collection: {
+                "type": "standard",
+                "options": {},
+                "indexes": [
+                    {
+                        "name": "idx_external_feeds_source_ts",
+                        "keys": [("source", ASCENDING), ("timestamp", DESCENDING)],
+                        "unique": False,
+                    },
+                    {
+                        "name": "idx_external_feeds_ts",
+                        "keys": [("timestamp", DESCENDING)],
+                        "unique": False,
+                    },
+                ],
+            },
         },
     }
 
@@ -302,6 +318,7 @@ def list_collections_and_indexes(
         cfg.incidents_collection,
         cfg.oncall_collection,
         cfg.control_state_collection,
+        cfg.external_feeds_collection,
     ]
 
     metadata_by_name: dict[str, dict[str, Any]] = {}
