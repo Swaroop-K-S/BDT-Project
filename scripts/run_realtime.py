@@ -39,12 +39,6 @@ from src.db.connection import (
     get_telemetry_collection,
     get_topology_collection,
 )
-from src.ingest.live_feeds import (
-    HybridExternalContext,
-    KptclSldcClient,
-    OpenMeteoWeatherClient,
-    fetch_live_hybrid_context,
-)
 from src.ingest.live_grid_feeds import (
     KptclSldcCollector,
     LiveGridFeedBundle,
@@ -247,11 +241,9 @@ def run_realtime_cycle(
     tick_time: datetime | None = None,
     window_minutes: int = 1,
     mode: RealtimeMode = "live_hybrid",
-    external_context: LiveGridFeedBundle | HybridExternalContext | None = None,
+    external_context: LiveGridFeedBundle | None = None,
     kptcl_collector: KptclSldcCollector | None = None,
     weather_collector: OpenMeteoWeatherCollector | None = None,
-    weather_client: OpenMeteoWeatherClient | None = None,
-    sldc_client: KptclSldcClient | None = None,
     offline_only: bool | None = None,
     dispatcher: TelegramAlertDispatcher | None = None,
     notifier_dispatcher: CompositeAlertDispatcher | None = None,
@@ -263,20 +255,10 @@ def run_realtime_cycle(
     control_state = get_control_state(db, cfg)
 
     # 1. Stream live telemetry tick grouped by metaField (live_hybrid or synthetic)
-    hybrid_ctx: LiveGridFeedBundle | HybridExternalContext | None = None
+    hybrid_ctx: LiveGridFeedBundle | None = None
     if mode == "live_hybrid":
         if external_context is not None:
             hybrid_ctx = external_context
-        elif weather_client is not None or sldc_client is not None:
-            hybrid_ctx = fetch_live_hybrid_context(
-                db,
-                assets,
-                settings=cfg,
-                weather_client=weather_client,
-                sldc_client=sldc_client,
-                now=ts,
-                offline_only=bool(offline_only),
-            )
         else:
             effective_offline = (
                 offline_only
@@ -373,28 +355,18 @@ def run_realtime_cycle(
         "verification": verify_summary,
     }
     if hybrid_ctx is not None:
-        if hasattr(hybrid_ctx, "kptcl"):
-            k = hybrid_ctx.kptcl
-            cycle_report["external_feeds"] = {
-                "state_demand_mw": k.state_demand_mw,
-                "bescom_mw": k.bescom_mw,
-                "ncep_renewables_mw": k.ncep_renewables_mw,
-                "pavagada_solar_mw": k.pavagada_solar_mw,
-                "grid_freq_hz": k.grid_freq_hz,
-                "ui_deviation_mw": k.ui_deviation_mw,
-                "feed_status": hybrid_ctx.overall_status,
-                "avg_ambient_c": hybrid_ctx.avg_ambient_c,
-                "weather_status": hybrid_ctx.weather_status,
-            }
-        else:
-            cycle_report["external_feeds"] = {
-                "bescom_mw": hybrid_ctx.sldc.bescom_mw,
-                "karnataka_demand_mw": hybrid_ctx.sldc.karnataka_demand_mw,
-                "grid_freq_hz": hybrid_ctx.sldc.grid_freq_hz,
-                "sldc_source": hybrid_ctx.sldc.source,
-                "avg_ambient_c": hybrid_ctx.avg_ambient_c,
-                "weather_source": hybrid_ctx.weather_source,
-            }
+        k = hybrid_ctx.kptcl
+        cycle_report["external_feeds"] = {
+            "state_demand_mw": k.state_demand_mw,
+            "bescom_mw": k.bescom_mw,
+            "ncep_renewables_mw": k.ncep_renewables_mw,
+            "pavagada_solar_mw": k.pavagada_solar_mw,
+            "grid_freq_hz": k.grid_freq_hz,
+            "ui_deviation_mw": k.ui_deviation_mw,
+            "feed_status": hybrid_ctx.overall_status,
+            "avg_ambient_c": hybrid_ctx.avg_ambient_c,
+            "weather_status": hybrid_ctx.weather_status,
+        }
     logger.info(
         "Real-time closed-loop cycle completed",
         extra={
@@ -521,8 +493,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         rng = random.Random(args.seed)
-        weather_client = OpenMeteoWeatherClient(offline_only=args.offline_only or args.in_memory)
-        sldc_client = KptclSldcClient(offline_only=args.offline_only or args.in_memory)
+        kptcl_collector = KptclSldcCollector(offline_only=args.offline_only or args.in_memory)
+        weather_collector = OpenMeteoWeatherCollector(offline_only=args.offline_only or args.in_memory)
         cycles_run = 0
         last_report: dict[str, Any] = {}
 
@@ -533,8 +505,8 @@ def main(argv: list[str] | None = None) -> int:
                 settings=settings,
                 window_minutes=args.window_minutes,
                 mode=args.mode,
-                weather_client=weather_client,
-                sldc_client=sldc_client,
+                kptcl_collector=kptcl_collector,
+                weather_collector=weather_collector,
                 offline_only=args.offline_only or args.in_memory,
                 dispatcher=dispatcher,
                 notifier_dispatcher=notifier_dispatcher,

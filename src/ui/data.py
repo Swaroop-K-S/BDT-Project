@@ -1,0 +1,922 @@
+"""Data loaders, KPI aggregators, live provenance readers, and pipeline triggers for ADMS UI."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from scripts.run_pipeline import run_end_to_end_pipeline
+from scripts.run_realtime import (
+    ensure_realtime_bootstrap,
+    run_realtime_cycle,
+    set_control_state,
+)
+from scripts.seed_topology import (
+    generate_hierarchical_topology,
+    generate_oncall_contacts,
+    seed_oncall_contacts,
+    seed_topology,
+)
+from src.alerts.incident_manager import ACTIVE_INCIDENT_STATUSES
+from src.alerts.notifiers import NtfyNotifier
+from src.config import GridSettings
+from src.db.collections import initialize_collections
+from src.db.connection import (
+    get_external_feeds_collection,
+    get_incidents_collection,
+    get_risk_snapshots_collection,
+    get_telemetry_collection,
+    get_topology_collection,
+)
+from src.ingest.simulator import (
+    FaultProfile,
+    generate_telemetry_readings,
+    ingest_telemetry_batches,
+)
+from src.logging_utils import get_logger
+from src.risk.risk_runner import run_risk_pipeline
+from src.ui.styles import format_incident_badge, format_risk_badge
+
+logger = get_logger(__name__)
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_TIER_TO_LEVEL: dict[str, str] = {
+    "CRITICAL": "CRITICAL",
+    "HIGH": "HIGH",
+    "MODERATE": "WATCH",
+    "LOW": "NORMAL",
+}
+
+
+def is_mongodb_uri_configured(settings: GridSettings) -> bool:
+    """Return True when MONGODB_URI (or GRID_MONGO_URI) is explicitly configured in env/.env."""
+    return bool(settings.mongodb_uri is not None and settings.mongodb_uri.get_secret_value().strip())
+
+
+def can_trigger_live_actions(source_mode: str, live_reachable: bool) -> bool:
+    """Enable dispatch controls whenever Demo Mode or a live MongoDB connection is active."""
+    return source_mode == "In-Memory Demo" or bool(live_reachable)
+
+
+def get_cold_start_status(db: Any, settings: GridSettings) -> dict[str, Any]:
+    """Inspect managed collection document counts to provide accurate cold-start guidance."""
+    existing = set(db.list_collection_names())
+    counts = {
+        "grid_topology": (
+            get_topology_collection(db, settings).count_documents({})
+            if settings.topology_collection in existing
+            else 0
+        ),
+        "grid_telemetry": (
+            get_telemetry_collection(db, settings).count_documents({})
+            if settings.telemetry_collection in existing
+            else 0
+        ),
+        "risk_snapshots": (
+            get_risk_snapshots_collection(db, settings).count_documents({})
+            if settings.risk_collection in existing
+            else 0
+        ),
+        "grid_incidents": (
+            get_incidents_collection(db, settings).count_documents({})
+            if settings.incidents_collection in existing
+            else 0
+        ),
+    }
+    return {
+        "counts": counts,
+        "needs_topology": counts["grid_topology"] == 0,
+        "needs_telemetry": counts["grid_telemetry"] == 0,
+        "needs_risk": counts["risk_snapshots"] == 0,
+        "is_cold_start": counts["risk_snapshots"] == 0,
+    }
+
+
+def build_demo_database(
+    fault_profile: FaultProfile = "mixed_stress",
+    duration_minutes: int = 30,
+    seed: int = 42,
+    settings: GridSettings | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Spin up an in-memory mongomock database populated with a full risk pipeline run."""
+    import mongomock
+
+    cfg = settings or GridSettings()
+    client = mongomock.MongoClient(tz_aware=True)
+    db = client[cfg.mongodb_db]
+    initialize_collections(db, cfg)
+
+    end_time = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    assets = generate_hierarchical_topology(seed=seed, as_of=end_time)
+    seed_topology(db, assets, cfg)
+    seed_oncall_contacts(db, generate_oncall_contacts(assets, cfg, as_of=end_time), cfg)
+
+    readings = generate_telemetry_readings(
+        assets=assets,
+        duration_minutes=duration_minutes,
+        interval_seconds=60,
+        end_time=end_time,
+        fault_profile=fault_profile,
+        nominal_frequency_hz=cfg.nominal_frequency_hz,
+        seed=seed,
+    )
+    ingest_telemetry_batches(db, readings, batch_size=500, settings=cfg)
+    risk_summary = run_risk_pipeline(
+        db=db,
+        window_minutes=duration_minutes,
+        as_of=end_time,
+        rolling_window_minutes=min(15, max(5, duration_minutes // 2)),
+        mode="python_fallback",
+        settings=cfg,
+    )
+    return db, {
+        "aggregation": risk_summary,
+        "incidents": risk_summary.get("incidents", {}),
+    }
+
+
+def reset_demo_state(
+    db: Any,
+    settings: GridSettings,
+    *,
+    fault_profile: FaultProfile = "normal",
+    duration_minutes: int = 30,
+    seed: int = 42,
+    updated_by: str = "control-room",
+) -> dict[str, Any]:
+    """Clear stale incidents & snapshots, refresh Bengaluru topology, and run a clean baseline."""
+    initialize_collections(db, settings)
+    inc_deleted = get_incidents_collection(db, settings).delete_many({}).deleted_count
+    snap_deleted = get_risk_snapshots_collection(db, settings).delete_many({}).deleted_count
+
+    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    assets = generate_hierarchical_topology(seed=seed, as_of=now)
+    seed_topology(db, assets, settings)
+    seed_oncall_contacts(db, generate_oncall_contacts(assets, settings, as_of=now), settings)
+    set_control_state(
+        db,
+        scenario_mode="normal",
+        target_feeder_id=None,
+        updated_by=updated_by,
+        settings=settings,
+    )
+
+    readings = generate_telemetry_readings(
+        assets=assets,
+        duration_minutes=duration_minutes,
+        interval_seconds=60,
+        end_time=now,
+        fault_profile=fault_profile,
+        nominal_frequency_hz=settings.nominal_frequency_hz,
+        seed=seed,
+    )
+    ingest_res = ingest_telemetry_batches(db, readings, batch_size=1000, settings=settings)
+    risk_res = run_risk_pipeline(
+        db=db,
+        window_minutes=duration_minutes,
+        as_of=now,
+        rolling_window_minutes=min(15, max(5, duration_minutes // 2)),
+        mode="auto",
+        settings=settings,
+    )
+    return {
+        "ok": True,
+        "incidents_cleared": int(inc_deleted),
+        "snapshots_cleared": int(snap_deleted),
+        "assets_refreshed": len(assets),
+        "telemetry_inserted": int(ingest_res.get("inserted_docs", 0)),
+        "risk_level_counts": risk_res.get("risk_level_counts", {}),
+    }
+
+
+def send_test_ntfy_alert(
+    settings: GridSettings,
+    *,
+    topic: str | None = None,
+    live_push: bool | None = None,
+) -> dict[str, Any]:
+    """Dispatch a synthetic test push notification via NtfyNotifier to verify phone delivery."""
+    use_live = settings.ntfy_enabled if live_push is None else bool(live_push)
+    notifier = NtfyNotifier(settings=settings, dry_run=not use_live, timeout_seconds=8.0)
+    target_topic = (topic or settings.ntfy_tier1_topic).strip()
+    now_iso = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+    test_incident = {
+        "incident_id": f"INC-TEST-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}",
+        "asset_id": "TX-IND-01-0101-01",
+        "asset_name": "Peenya Industrial 1600kVA Transformer #1",
+        "substation_id": "SUB-IND-01",
+        "feeder_id": "FDR11-IND-01-01-01",
+        "zone_type": "industrial",
+        "risk_level": "HIGH",
+        "risk_score": 76.4,
+        "status": "OPEN",
+        "escalation_level": 1,
+        "triggered_reasons": [f"ADMS Control Room push verification test at {now_iso}"],
+        "recommended_action": "No field action needed; confirms ntfy phone alert delivery.",
+    }
+    test_contact = {
+        "contact_id": "ONCALL-TEST-T1",
+        "tier": 1,
+        "name": "ADMS Verification",
+        "ntfy_topic": target_topic,
+        "email": settings.oncall_tier1_email,
+    }
+    return notifier.send(
+        test_incident,
+        test_contact,
+        event_type="open",
+        reason="Test notification triggered from ADMS Control Room L3 panel.",
+    )
+
+
+def get_live_collection_stats(db: Any, settings: GridSettings) -> dict[str, Any]:
+    """Collect live MongoDB collStats, dbStats, index counts, and Change Stream capability."""
+    managed = [
+        ("grid_telemetry", settings.telemetry_collection, True),
+        ("risk_snapshots", settings.risk_collection, False),
+        ("grid_topology", settings.topology_collection, False),
+        ("grid_incidents", settings.incidents_collection, False),
+        ("oncall_contacts", settings.oncall_collection, False),
+    ]
+    existing = set(db.list_collection_names())
+    rows: list[dict[str, Any]] = []
+    telemetry_stats: dict[str, Any] = {}
+    total_active_indexes = 0
+
+    for label, coll_name, is_ts in managed:
+        if coll_name not in existing:
+            entry = {
+                "collection": coll_name,
+                "kind": "Time Series" if is_ts else "Standard",
+                "documents": 0,
+                "logical_size_bytes": 0,
+                "storage_size_bytes": 0,
+                "index_size_bytes": 0,
+                "index_count": 0,
+                "compression_ratio": None,
+                "bytes_per_doc": None,
+                "bucket_count": None,
+                "live_collstats": False,
+            }
+            rows.append(entry)
+            if label == "grid_telemetry":
+                telemetry_stats = entry
+            continue
+
+        coll = db[coll_name]
+        doc_count = int(coll.count_documents({}))
+        logical_bytes: int | None = None
+        storage_bytes: int | None = None
+        index_bytes: int | None = None
+        bucket_count: int | None = None
+        idx_count = 0
+        live_ok = False
+
+        try:
+            idx_count = len(list(coll.list_indexes()))
+        except Exception:
+            idx_count = 0
+
+        try:
+            raw = db.command("collStats", coll_name)
+            live_ok = True
+            logical_bytes = int(raw.get("size", 0))
+            storage_bytes = int(raw.get("storageSize", 0))
+            index_bytes = int(raw.get("totalIndexSize", 0))
+            if raw.get("nindexes") is not None:
+                idx_count = int(raw["nindexes"])
+            ts_info = raw.get("timeseries")
+            if isinstance(ts_info, dict) and ts_info.get("bucketCount") is not None:
+                bucket_count = int(ts_info["bucketCount"])
+        except Exception:
+            sample_docs = list(coll.find({}, {"_id": 0}).limit(50))
+            if sample_docs and doc_count > 0:
+                avg_doc_bytes = (
+                    sum(len(json.dumps(d, default=str).encode("utf-8")) for d in sample_docs)
+                    / len(sample_docs)
+                )
+                logical_bytes = int(avg_doc_bytes * doc_count)
+                storage_bytes = int(logical_bytes * (0.28 if is_ts else 0.65))
+                index_bytes = int(logical_bytes * 0.12)
+            else:
+                logical_bytes = 0
+                storage_bytes = 0
+                index_bytes = 0
+
+        total_active_indexes += idx_count
+        ratio = (
+            round(logical_bytes / storage_bytes, 2)
+            if logical_bytes and storage_bytes and storage_bytes > 0
+            else None
+        )
+        bytes_per_doc = (
+            round(storage_bytes / doc_count, 2)
+            if storage_bytes is not None and doc_count > 0
+            else None
+        )
+        entry = {
+            "collection": coll_name,
+            "kind": "Time Series" if is_ts else "Standard",
+            "documents": doc_count,
+            "logical_size_bytes": logical_bytes,
+            "storage_size_bytes": storage_bytes,
+            "index_size_bytes": index_bytes,
+            "index_count": idx_count,
+            "compression_ratio": ratio,
+            "bytes_per_doc": bytes_per_doc,
+            "bucket_count": bucket_count,
+            "live_collstats": live_ok,
+        }
+        rows.append(entry)
+        if label == "grid_telemetry":
+            telemetry_stats = entry
+
+    db_stats: dict[str, Any] = {"available": False}
+    try:
+        raw_db = db.command("dbStats")
+        db_stats = {
+            "available": True,
+            "collections": int(raw_db.get("collections", 0)),
+            "data_size_bytes": int(raw_db.get("dataSize", 0)),
+            "storage_size_bytes": int(raw_db.get("storageSize", 0)),
+            "index_size_bytes": int(raw_db.get("indexSize", 0)),
+        }
+    except Exception:
+        pass
+
+    change_stream_status = "UNAVAILABLE (IN-MEMORY)"
+    try:
+        hello = db.command("hello")
+        if hello.get("setName"):
+            change_stream_status = f"NATIVE CHANGE STREAMS ({hello['setName']})"
+        else:
+            change_stream_status = "POLL FALLBACK (STANDALONE)"
+    except Exception:
+        pass
+
+    return {
+        "telemetry": telemetry_stats,
+        "collections": rows,
+        "total_active_indexes": total_active_indexes,
+        "db_stats": db_stats,
+        "change_stream_status": change_stream_status,
+        "is_live_collstats": any(r["live_collstats"] for r in rows),
+    }
+
+
+def load_benchmark_report_markdown(report_path: Path | None = None) -> str | None:
+    """Load canonical Markdown benchmark report if present."""
+    path = report_path or (_PROJECT_ROOT / "reports" / "benchmark_report.md")
+    return path.read_text(encoding="utf-8") if path.exists() else None
+
+
+def load_benchmark_report_json(report_path: Path | None = None) -> dict[str, Any] | None:
+    """Load canonical JSON benchmark report if present."""
+    path = report_path or (_PROJECT_ROOT / "reports" / "benchmark_report.json")
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def load_external_provenance(db: Any, settings: GridSettings) -> dict[str, Any]:
+    """Read live/cached KPTCL SLDC, Open-Meteo weather, and OSM topology provenance from MongoDB."""
+    existing = set(db.list_collection_names())
+    kptcl_doc: dict[str, Any] | None = None
+    weather_doc: dict[str, Any] | None = None
+
+    if settings.external_feeds_collection in existing:
+        ext_coll = get_external_feeds_collection(db, settings)
+        kptcl_doc = ext_coll.find_one({"source": "kptcl_sldc"}, {"_id": 0}, sort=[("timestamp", -1)])
+        weather_doc = ext_coll.find_one({"source": "open_meteo"}, {"_id": 0}, sort=[("timestamp", -1)])
+
+    latest_tel: dict[str, Any] | None = None
+    if settings.telemetry_collection in existing:
+        latest_tel = get_telemetry_collection(db, settings).find_one(
+            {},
+            {
+                "_id": 0,
+                "external_context": 1,
+                "bescom_mw": 1,
+                "karnataka_demand_mw": 1,
+                "grid_freq_hz": 1,
+                "frequency_hz": 1,
+                "ambient_temp_c": 1,
+                "ambient_source": 1,
+                "data_origin": 1,
+            },
+            sort=[("timestamp", -1)],
+        )
+
+    state_demand_mw: float | None = None
+    bescom_mw: float | None = None
+    grid_freq_hz: float | None = None
+    ncep_renewables_mw: float | None = None
+    ui_deviation_mw: float | None = None
+    avg_ambient_c: float | None = None
+    ambient_source = "OPEN-METEO"
+    feed_status = "CACHED"
+    data_origin = "LIVE_KPTCL_HYBRID"
+
+    if kptcl_doc and isinstance(kptcl_doc.get("payload"), dict):
+        p = kptcl_doc["payload"]
+        state_demand_mw = float(p["state_demand_mw"]) if p.get("state_demand_mw") is not None else None
+        bescom_mw = float(p["bescom_mw"]) if p.get("bescom_mw") is not None else None
+        grid_freq_hz = float(p["grid_freq_hz"]) if p.get("grid_freq_hz") is not None else None
+        ncep_renewables_mw = float(p["ncep_renewables_mw"]) if p.get("ncep_renewables_mw") is not None else None
+        ui_deviation_mw = float(p["ui_deviation_mw"]) if p.get("ui_deviation_mw") is not None else None
+        feed_status = "LIVE" if str(kptcl_doc.get("status", "")).upper() == "LIVE" else "CACHED"
+
+    if weather_doc and isinstance(weather_doc.get("payload"), dict):
+        wp = weather_doc["payload"]
+        avg_ambient_c = float(wp["avg_ambient_c"]) if wp.get("avg_ambient_c") is not None else None
+        ambient_source = "OPEN-METEO"
+        if str(weather_doc.get("status", "")).upper() == "LIVE" and feed_status != "LIVE":
+            feed_status = "LIVE"
+
+    if latest_tel:
+        ext_ctx = latest_tel.get("external_context") if isinstance(latest_tel.get("external_context"), dict) else {}
+        if state_demand_mw is None:
+            raw_sd = ext_ctx.get("state_demand_mw", latest_tel.get("karnataka_demand_mw"))
+            if raw_sd is not None:
+                state_demand_mw = float(raw_sd)
+        if bescom_mw is None:
+            raw_b = ext_ctx.get("bescom_mw", latest_tel.get("bescom_mw"))
+            if raw_b is not None:
+                bescom_mw = float(raw_b)
+        if grid_freq_hz is None:
+            raw_f = ext_ctx.get("grid_freq_hz") or latest_tel.get("grid_freq_hz") or latest_tel.get("frequency_hz")
+            if raw_f is not None:
+                grid_freq_hz = float(raw_f)
+        if ncep_renewables_mw is None and ext_ctx.get("ncep_renewables_mw") is not None:
+            ncep_renewables_mw = float(ext_ctx["ncep_renewables_mw"])
+        if ui_deviation_mw is None and ext_ctx.get("ui_deviation_mw") is not None:
+            ui_deviation_mw = float(ext_ctx["ui_deviation_mw"])
+        if avg_ambient_c is None:
+            raw_a = ext_ctx.get("ambient_temp_c", latest_tel.get("ambient_temp_c"))
+            if raw_a is not None:
+                avg_ambient_c = float(raw_a)
+        if latest_tel.get("ambient_source"):
+            ambient_source = "OPEN-METEO" if "open-meteo" in str(latest_tel["ambient_source"]).lower() else "FALLBACK"
+        if latest_tel.get("data_origin"):
+            data_origin = str(latest_tel["data_origin"])
+        if ext_ctx.get("feed_status") == "LIVE":
+            feed_status = "LIVE"
+
+    topology_source_label = "OSM BENGALURU (KPTCL/BESCOM)"
+    if settings.topology_collection in existing:
+        osm_cnt = get_topology_collection(db, settings).count_documents({"topology_source": {"$regex": "^osm"}})
+        if osm_cnt == 0:
+            topology_source_label = "BENGALURU GRID MODEL (KPTCL/BESCOM)"
+
+    return {
+        "state_demand_mw": round(state_demand_mw, 1) if state_demand_mw is not None else None,
+        "bescom_mw": round(bescom_mw, 1) if bescom_mw is not None else None,
+        "grid_freq_hz": round(grid_freq_hz, 2) if grid_freq_hz is not None else 50.0,
+        "ncep_renewables_mw": round(ncep_renewables_mw, 1) if ncep_renewables_mw is not None else None,
+        "ui_deviation_mw": round(ui_deviation_mw, 1) if ui_deviation_mw is not None else None,
+        "avg_ambient_c": round(avg_ambient_c, 1) if avg_ambient_c is not None else None,
+        "ambient_source": ambient_source,
+        "feed_status": feed_status,
+        "topology_source_label": topology_source_label,
+        "data_origin": data_origin,
+    }
+
+
+def trigger_risk_pipeline_safe(
+    db: Any,
+    settings: GridSettings,
+    *,
+    window_minutes: int = 90,
+    fault_profile: FaultProfile = "mixed_stress",
+    seed_if_empty: bool = True,
+) -> dict[str, Any]:
+    """Safely trigger risk assessment (or full end-to-end seed+ingest+assess if telemetry is empty)."""
+    try:
+        status = get_cold_start_status(db, settings)
+        if status["needs_telemetry"] and seed_if_empty:
+            pipeline_report = run_end_to_end_pipeline(
+                db=db,
+                settings=settings,
+                duration_minutes=max(30, min(window_minutes, 60)),
+                interval_seconds=60,
+                fault_profile=fault_profile,
+                agg_mode="auto",
+                verify_idempotency=False,
+            )
+            risk_report = run_risk_pipeline(
+                db=db,
+                window_minutes=window_minutes,
+                as_of="latest",
+                mode="auto",
+                settings=settings,
+            )
+            return {
+                "ok": True,
+                "mode": "full_seed_and_assess",
+                "message": (
+                    f"Seeded {pipeline_report['topology']['total_assets']} assets, ingested "
+                    f"{pipeline_report['ingestion']['inserted_docs']:,} telemetry docs, and scored "
+                    f"{risk_report['snapshots_written']} assets "
+                    f"(P1 CRITICAL={risk_report['risk_level_counts'].get('CRITICAL', 0)}, "
+                    f"P2 HIGH={risk_report['risk_level_counts'].get('HIGH', 0)})."
+                ),
+                "summary": risk_report,
+            }
+
+        risk_report = run_risk_pipeline(
+            db=db,
+            window_minutes=window_minutes,
+            as_of="latest",
+            mode="auto",
+            settings=settings,
+        )
+        return {
+            "ok": True,
+            "mode": "risk_assessment",
+            "message": (
+                f"Risk pipeline completed ({risk_report['mode']}): "
+                f"{risk_report['snapshots_written']} snapshots updated "
+                f"[P1 CRITICAL={risk_report['risk_level_counts'].get('CRITICAL', 0)}, "
+                f"P2 HIGH={risk_report['risk_level_counts'].get('HIGH', 0)}, "
+                f"P3 WATCH={risk_report['risk_level_counts'].get('WATCH', 0)}]."
+            ),
+            "summary": risk_report,
+        }
+    except Exception as exc:
+        logger.exception("Dashboard risk pipeline trigger failed")
+        return {
+            "ok": False,
+            "mode": "error",
+            "message": f"Risk pipeline failed: {type(exc).__name__}: {exc}",
+            "summary": None,
+        }
+
+
+def _normalize_risk_doc(doc: dict[str, Any], topo: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Normalize snapshots from either windowed or standard risk runs safely."""
+    t = topo or {}
+    coords = (t.get("location") or {}).get("coordinates") or [None, None]
+    ratings = doc.get("ratings") or {}
+    metrics = doc.get("window_metrics") or {}
+    factors = doc.get("factors") or {}
+
+    risk_level = doc.get("risk_level") or _TIER_TO_LEVEL.get(str(doc.get("risk_tier", "LOW")), "NORMAL")
+    risk_tier = doc.get("risk_tier") or (
+        "CRITICAL"
+        if risk_level == "CRITICAL"
+        else "HIGH"
+        if risk_level == "HIGH"
+        else "MODERATE"
+        if risk_level == "WATCH"
+        else "LOW"
+    )
+
+    load_ratio = doc.get("load_utilization_ratio")
+    if load_ratio is None:
+        load_ratio = float(doc.get("max_utilization_pct", 0.0)) / 100.0
+    max_util_pct = round(float(doc.get("max_utilization_pct", float(load_ratio) * 100.0)), 1)
+
+    oil_temp = doc.get("max_oil_temp_c")
+    if oil_temp is None and isinstance(metrics, dict):
+        oil_temp = metrics.get("max_oil_temp_c")
+
+    load_subscore = round(
+        min(100.0, max(0.0, float(factors.get("thermal_score", min(100.0, max_util_pct * 0.9))))),
+        1,
+    )
+    thermal_stress = round(
+        min(100.0, max(0.0, float(doc.get("thermal_stress_index", factors.get("temperature_score", 0.0))))),
+        1,
+    )
+    pq_penalty = round(
+        min(
+            100.0,
+            max(
+                0.0,
+                float(
+                    doc.get(
+                        "power_quality_penalty",
+                        max(
+                            float(factors.get("voltage_score", 0.0)),
+                            float(factors.get("frequency_score", 0.0)),
+                            float(factors.get("breaker_trip_score", 0.0)),
+                        ),
+                    )
+                ),
+            ),
+        ),
+        1,
+    )
+
+    raw_reasons = doc.get("triggered_reasons")
+    if isinstance(raw_reasons, list) and raw_reasons:
+        reasons_list = [str(x) for x in raw_reasons]
+    elif isinstance(raw_reasons, str) and raw_reasons.strip():
+        reasons_list = [raw_reasons.strip()]
+    else:
+        driver = str(doc.get("dominant_driver", "nominal"))
+        reasons_list = (
+            ["All monitored electrical and thermal parameters within nominal operating limits"]
+            if driver == "nominal"
+            else [f"Primary risk driver: {driver} (max utilization {max_util_pct:.1f}%)"]
+        )
+
+    action = doc.get("recommended_action")
+    if not action:
+        if risk_level == "CRITICAL":
+            action = "Dispatch field crew, inspect protection relays, and initiate immediate load transfer."
+        elif risk_level == "HIGH":
+            action = "Prepare tie-switch load shifting and inspect transformer cooling systems."
+        elif risk_level == "WATCH":
+            action = "Increase SCADA monitoring cadence and track 15-minute thermal/load trends."
+        else:
+            action = "Continue standard automated SCADA monitoring; no operator action required."
+
+    return {
+        "asset_id": str(doc["asset_id"]),
+        "asset_name": str(doc.get("asset_name", t.get("name", doc["asset_id"]))),
+        "asset_type": str(doc.get("asset_type", t.get("asset_type", "unknown"))),
+        "zone_type": str(doc.get("zone_type", t.get("zone_type", "unknown"))),
+        "substation_id": str(doc.get("substation_id", t.get("substation_id", "UNKNOWN"))),
+        "feeder_id": str(doc.get("feeder_id", t.get("feeder_id", "UNKNOWN"))),
+        "risk_score": round(float(doc.get("risk_score", 0.0)), 2),
+        "risk_level": str(risk_level),
+        "risk_badge": format_risk_badge(str(risk_level)),
+        "risk_tier": str(risk_tier),
+        "dominant_driver": str(doc.get("dominant_driver", "nominal")),
+        "load_utilization_ratio": round(float(load_ratio), 4),
+        "avg_utilization_pct": round(float(doc.get("avg_utilization_pct", 0.0)), 1),
+        "max_utilization_pct": max_util_pct,
+        "load_subscore": load_subscore,
+        "thermal_stress_index": thermal_stress,
+        "power_quality_penalty": pq_penalty,
+        "max_current_a": round(float(doc.get("max_current_a", metrics.get("peak_current_a", 0.0))), 2),
+        "max_oil_temp_c": round(float(oil_temp), 2) if oil_temp is not None else None,
+        "max_voltage_dev_pu": round(float(doc.get("max_voltage_dev_pu", metrics.get("max_voltage_dev_pu", 0.0))), 4),
+        "max_freq_dev_hz": round(float(doc.get("max_freq_dev_hz", 0.0)), 4),
+        "breaker_trips": int(doc.get("breaker_trips", metrics.get("breaker_trip_count", 0))),
+        "rated_kva": float(ratings.get("rated_kva", t.get("rated_kva", 1000.0))),
+        "max_oil_temp_limit_c": float(ratings.get("max_oil_temp_c", t.get("max_oil_temp_c", 95.0))),
+        "triggered_reasons": "; ".join(reasons_list),
+        "triggered_reasons_list": reasons_list,
+        "recommended_action": str(action),
+        "window_end": doc.get("window_end"),
+        "operator": str(t.get("operator") or "BESCOM/KPTCL"),
+        "lon": coords[0],
+        "lat": coords[1],
+    }
+
+
+def _load_dashboard_frames(db: Any, settings: GridSettings, zone_type: str | None = None) -> dict[str, Any]:
+    """Load normalized topology, latest risk_snapshots, and grid_incidents DataFrames safely."""
+    import pandas as pd
+
+    zone_filter: dict[str, Any] = (
+        {"zone_type": zone_type} if zone_type and zone_type != "ALL" else {}
+    )
+    topology_docs = list(get_topology_collection(db, settings).find(zone_filter, {"_id": 0}))
+    topo_map = {d["asset_id"]: d for d in topology_docs if "asset_id" in d}
+
+    risk_docs = list(
+        get_risk_snapshots_collection(db, settings)
+        .find(zone_filter, {"_id": 0})
+        .sort([("window_end", -1), ("risk_score", -1)])
+    )
+    latest_rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for doc in risk_docs:
+        aid = doc.get("asset_id")
+        if aid and aid not in seen:
+            seen.add(aid)
+            latest_rows.append(_normalize_risk_doc(doc, topo_map.get(aid)))
+
+    incident_docs = list(
+        get_incidents_collection(db, settings)
+        .find(zone_filter, {"_id": 0})
+        .sort([("risk_score", -1), ("updated_at", -1)])
+    )
+    normalized_incidents: list[dict[str, Any]] = []
+    for inc in incident_docs:
+        inc_copy = dict(inc)
+        if "risk_level" not in inc_copy:
+            inc_copy["risk_level"] = _TIER_TO_LEVEL.get(str(inc_copy.get("risk_tier", "LOW")), "NORMAL")
+        auto_ver = bool(inc_copy.get("auto_verified", False))
+        inc_copy["auto_verified"] = auto_ver
+        inc_copy["risk_badge"] = format_risk_badge(str(inc_copy["risk_level"]))
+        inc_copy["status_badge"] = format_incident_badge(
+            str(inc_copy.get("status", "OPEN")), auto_verified=auto_ver
+        )
+        reasons = inc_copy.get("triggered_reasons")
+        if isinstance(reasons, list):
+            inc_copy["triggered_reasons"] = "; ".join(str(r) for r in reasons)
+        elif not reasons:
+            inc_copy["triggered_reasons"] = str(inc_copy.get("summary") or inc_copy.get("dominant_driver", ""))
+        if not inc_copy.get("recommended_action"):
+            inc_copy["recommended_action"] = (
+                "Inspect asset telemetry, verify relay logs, and prepare feeder load transfer."
+            )
+        inc_copy["escalation_level"] = int(inc_copy.get("escalation_level", 1))
+        inc_copy["tier_label"] = f"Tier {inc_copy['escalation_level']}"
+        norm_cnt = int(inc_copy.get("consecutive_normal_windows", 0))
+        inc_copy["consecutive_normal_windows"] = norm_cnt
+        inc_copy["verification_progress"] = f"{norm_cnt}/{settings.verify_consecutive_windows} windows"
+        normalized_incidents.append(inc_copy)
+
+    return {
+        "topology_df": pd.DataFrame(topology_docs),
+        "risk_df": pd.DataFrame(latest_rows),
+        "incidents_df": pd.DataFrame(normalized_incidents),
+    }
+
+
+def compute_kpis(risk_df: Any, incidents_df: Any) -> dict[str, Any]:
+    """Compute top-level ADMS KPIs, strictly separating latest-window assets from open alarm queue."""
+    total_assets = int(len(risk_df))
+    if not incidents_df.empty and "status" in incidents_df.columns:
+        status_col = incidents_df["status"]
+        open_incidents = int(status_col.isin(list(ACTIVE_INCIDENT_STATUSES)).sum())
+        escalated_incidents = int((status_col == "ESCALATED").sum())
+        verifying_incidents = int((status_col == "VERIFYING").sum())
+    else:
+        open_incidents = 0
+        escalated_incidents = 0
+        verifying_incidents = 0
+
+    if risk_df.empty:
+        return {
+            "total_assets": 0,
+            "active_critical": 0,
+            "active_high": 0,
+            "active_watch": 0,
+            "critical_high_assets": 0,
+            "open_incidents": open_incidents,
+            "escalated_incidents": escalated_incidents,
+            "verifying_incidents": verifying_incidents,
+            "active_total_alerts": open_incidents,
+            "peak_feeder_load_pct": 0.0,
+            "avg_oil_temp_c": None,
+            "max_oil_temp_c": None,
+            "mean_risk_score": 0.0,
+            "max_risk_score": 0.0,
+        }
+
+    critical_cnt = int((risk_df["risk_level"] == "CRITICAL").sum())
+    high_cnt = int((risk_df["risk_level"] == "HIGH").sum())
+    watch_cnt = int((risk_df["risk_level"] == "WATCH").sum())
+    peak_load = float(risk_df["max_utilization_pct"].max())
+    oil_vals = risk_df["max_oil_temp_c"].dropna()
+    avg_oil = float(oil_vals.mean()) if not oil_vals.empty else None
+    max_oil = float(oil_vals.max()) if not oil_vals.empty else None
+    mean_risk = float(risk_df["risk_score"].mean())
+    max_risk = float(risk_df["risk_score"].max())
+
+    return {
+        "total_assets": total_assets,
+        "active_critical": critical_cnt,
+        "active_high": high_cnt,
+        "active_watch": watch_cnt,
+        "critical_high_assets": critical_cnt + high_cnt,
+        "open_incidents": open_incidents,
+        "escalated_incidents": escalated_incidents,
+        "verifying_incidents": verifying_incidents,
+        "active_total_alerts": open_incidents,
+        "peak_feeder_load_pct": round(peak_load, 1),
+        "avg_oil_temp_c": round(avg_oil, 1) if avg_oil is not None else None,
+        "max_oil_temp_c": round(max_oil, 1) if max_oil is not None else None,
+        "mean_risk_score": round(mean_risk, 1),
+        "max_risk_score": round(max_risk, 1),
+    }
+
+
+def build_feeder_rollup_df(risk_df: Any) -> Any:
+    """Aggregate asset risk snapshots to feeder level with worst priority, reasons, and actions."""
+    import pandas as pd
+
+    if risk_df.empty:
+        return pd.DataFrame()
+
+    rows: list[dict[str, Any]] = []
+    for feeder_id, grp in risk_df.groupby("feeder_id", sort=False):
+        ordered = grp.sort_values("risk_score", ascending=False)
+        worst = ordered.iloc[0]
+        rows.append(
+            {
+                "feeder_id": feeder_id,
+                "substation_id": worst["substation_id"],
+                "zone_type": str(worst["zone_type"]).title(),
+                "assets": len(grp),
+                "critical_assets": int((grp["risk_level"] == "CRITICAL").sum()),
+                "high_assets": int((grp["risk_level"] == "HIGH").sum()),
+                "risk_level": worst["risk_level"],
+                "risk_badge": format_risk_badge(str(worst["risk_level"])),
+                "max_risk_score": round(float(ordered["risk_score"].max()), 1),
+                "peak_load_pct": round(float(grp["max_utilization_pct"].max()), 1),
+                "triggered_reasons": worst["triggered_reasons"],
+                "recommended_action": worst["recommended_action"],
+            }
+        )
+    return pd.DataFrame(rows).sort_values("max_risk_score", ascending=False)
+
+
+def load_asset_telemetry_df(
+    db: Any,
+    settings: GridSettings,
+    asset_id: str,
+    *,
+    lookback_minutes: int = 90,
+    limit: int = 1500,
+) -> Any:
+    """Load telemetry strictly anchored to the asset's latest timestamp (no multi-day gaps)."""
+    import pandas as pd
+
+    coll = get_telemetry_collection(db, settings)
+    latest_doc = coll.find_one(
+        {"metadata.asset_id": asset_id},
+        {"timestamp": 1, "_id": 0},
+        sort=[("timestamp", -1)],
+    )
+    if not latest_doc or latest_doc.get("timestamp") is None:
+        return pd.DataFrame()
+
+    latest_ts = latest_doc["timestamp"]
+    window_start = latest_ts - timedelta(minutes=max(1, int(lookback_minutes)))
+
+    docs = list(
+        coll.find(
+            {
+                "metadata.asset_id": asset_id,
+                "timestamp": {"$gte": window_start, "$lte": latest_ts},
+            },
+            {"_id": 0},
+        )
+        .sort("timestamp", -1)
+        .limit(limit)
+    )
+    if not docs:
+        return pd.DataFrame()
+    docs.reverse()
+
+    rows = []
+    for d in docs:
+        load_kw = d.get("active_power_kw")
+        if load_kw is None:
+            load_kw = float(d.get("load_mw", 0.0)) * 1000.0
+        pf = d.get("power_factor")
+        freq = d.get("frequency_hz")
+        rows.append(
+            {
+                "timestamp": d["timestamp"],
+                "load_kw": round(float(load_kw), 2),
+                "utilization_pct": float(d.get("utilization_pct", 0.0)),
+                "oil_temp_c": float(d["oil_temp_c"]) if d.get("oil_temp_c") is not None else None,
+                "ambient_temp_c": (
+                    float(d["ambient_temp_c"]) if d.get("ambient_temp_c") is not None else None
+                ),
+                "voltage_pu": float(d.get("voltage_pu", 0.0)),
+                "power_factor": float(pf) if pf is not None else None,
+                "frequency_hz": float(freq) if freq is not None else None,
+                "event_flag": str(d.get("event_flag", "NONE")),
+            }
+        )
+
+    df = pd.DataFrame(rows)
+    df = df.sort_values("timestamp").drop_duplicates(subset=["timestamp"], keep="last").reset_index(drop=True)
+    if df["oil_temp_c"].notna().any():
+        if df["ambient_temp_c"].notna().any():
+            df["ambient_temp_c"] = df["ambient_temp_c"].ffill().bfill()
+        else:
+            df["ambient_temp_c"] = 31.0
+    return df
+
+
+def execute_control_action(
+    db: Any,
+    settings: GridSettings,
+    *,
+    scenario_mode: str,
+    target_feeder: str | None,
+    operator_name: str,
+    offline_only: bool = False,
+) -> dict[str, Any]:
+    """Persist grid_control_state and run one immediate live_hybrid realtime cycle."""
+    set_control_state(
+        db,
+        scenario_mode=scenario_mode,  # type: ignore[arg-type]
+        target_feeder_id=target_feeder,
+        updated_by=operator_name,
+        settings=settings,
+    )
+    assets = ensure_realtime_bootstrap(db, settings)
+    return run_realtime_cycle(
+        db,
+        assets,
+        settings=settings,
+        window_minutes=1,
+        mode="live_hybrid",
+        offline_only=offline_only,
+    )

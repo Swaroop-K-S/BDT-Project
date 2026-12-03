@@ -72,24 +72,51 @@ def _extract_number(text: str) -> float | None:
     return float(match.group(0)) if match else None
 
 
+def _normalize_cell(text: str) -> str:
+    return re.sub(r"\s+", " ", text.replace("\xa0", " ")).strip()
+
+
+def _split_inline_kv(cell: str) -> tuple[str, str] | None:
+    """Split a self-contained cell like 'HESCOM : 2616' or 'PAVAGADA KSPDCL: 1597'."""
+    m = re.match(r"^([^:]+?)\s*:\s*(-?[\d,]+(?:\.\d+)?(?:\s*(?:MW|Hz))?)$", cell, flags=re.IGNORECASE)
+    if not m:
+        return None
+    return m.group(1).strip(), m.group(2).strip()
+
+
 def parse_kptcl_home_html(html_text: str) -> dict[str, Any]:
     """Parse State Demand, Generation, NCEP Renewables, Pavagada Solar, and 5 ESCOM loads."""
     soup = BeautifulSoup(html_text, "html.parser")
-    data: dict[str, Any] = {"escoms": {}}
+    data: dict[str, Any] = {"escoms": {}, "freq_dropout_detected": False}
+    renewable_components: dict[str, float] = {}
 
     def _match_kv(label: str, val_str: str) -> None:
-        low = re.sub(r"\s+", " ", label).strip().lower()
+        low = _normalize_cell(label).lower()
         val = _extract_number(val_str)
-        if val is None or val < 0:
+        if val is None:
+            return
+        if "freq" in low:
+            if val == 0.0 or not is_valid_grid_frequency(val):
+                data["freq_dropout_detected"] = True
+            else:
+                data.setdefault("grid_freq_hz", round(val, 3))
+            return
+        if ("state ui" in low or re.search(r"\bui\b", low) is not None) and -5000.0 <= val <= 5000.0:
+            if val != 0.0:
+                data.setdefault("ui_deviation_mw", round(val, 1))
+            return
+        if val < 0:
             return
         for escom in ESCOM_NAMES:
-            if escom.lower() in low and 50.0 <= val <= 15000.0:
+            if re.search(rf"\b{escom.lower()}\b", low) and 50.0 <= val <= 15000.0:
                 data["escoms"].setdefault(escom, round(val, 1))
                 return
         if "pavagada" in low and 0.0 <= val <= 5000.0:
             data.setdefault("pavagada_solar_mw", round(val, 1))
         elif ("ncep" in low or "renewable" in low) and 0.0 <= val <= 20000.0:
             data.setdefault("ncep_renewables_mw", round(val, 1))
+        elif ("solar" in low or "wind" in low) and 0.0 <= val <= 15000.0:
+            renewable_components.setdefault(low, round(val, 1))
         elif (
             ("state demand" in low or "karnataka demand" in low or "total demand" in low or low == "demand")
             and 1500.0 <= val <= 35000.0
@@ -102,16 +129,37 @@ def parse_kptcl_home_html(html_text: str) -> dict[str, Any]:
             data.setdefault("state_generation_mw", round(val, 1))
 
     for row in soup.find_all("tr"):
-        cells = [c.get_text(" ", strip=True) for c in row.find_all(["th", "td"])]
+        cells = [_normalize_cell(c.get_text(" ", strip=True)) for c in row.find_all(["th", "td"])]
+        self_contained: set[int] = set()
+        for idx, cell in enumerate(cells):
+            kv = _split_inline_kv(cell)
+            if kv is not None:
+                _match_kv(kv[0], kv[1])
+                self_contained.add(idx)
         for idx in range(len(cells) - 1):
+            if idx in self_contained or (idx + 1) in self_contained:
+                continue
+            # Do not pair a cell that already contains a number as a label with its neighbor
+            if _extract_number(cells[idx]) is not None:
+                continue
             _match_kv(cells[idx], cells[idx + 1])
 
-    flat = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
+    flat = _normalize_cell(soup.get_text(" ", strip=True))
     regex_map: list[tuple[str, str, float, float]] = [
         ("state_demand_mw", r"(?:State|Karnataka|Total)\s+Demand\s*[:\-]?\s*([\d,]+(?:\.\d+)?)", 1500.0, 35000.0),
         ("state_generation_mw", r"(?:State|Total)\s+Generation\s*[:\-]?\s*([\d,]+(?:\.\d+)?)", 1000.0, 35000.0),
-        ("ncep_renewables_mw", r"(?:NCEP(?:\s+Renewables)?|Renewables)\s*[:\-]?\s*([\d,]+(?:\.\d+)?)", 0.0, 20000.0),
-        ("pavagada_solar_mw", r"Pavagada(?:\s+Solar)?\s*[:\-]?\s*([\d,]+(?:\.\d+)?)", 0.0, 5000.0),
+        (
+            "ncep_renewables_mw",
+            r"(?:NCEP(?:\s+(?:Generation|Renewables|Gen))?s?|Renewables)\s*[:\-]?\s*([\d,]+(?:\.\d+)?)",
+            0.0,
+            20000.0,
+        ),
+        (
+            "pavagada_solar_mw",
+            r"Pavagada(?:\s+(?:Solar|KSPDCL))?\s*[:\-]?\s*([\d,]+(?:\.\d+)?)",
+            0.0,
+            5000.0,
+        ),
     ]
     for key, pattern, lo, hi in regex_map:
         if key not in data:
@@ -120,6 +168,9 @@ def parse_kptcl_home_html(html_text: str) -> dict[str, Any]:
                 val = float(m.group(1).replace(",", ""))
                 if lo <= val <= hi:
                     data[key] = round(val, 1)
+
+    if "ncep_renewables_mw" not in data and renewable_components:
+        data["ncep_renewables_mw"] = round(sum(renewable_components.values()), 1)
 
     for escom in ESCOM_NAMES:
         if escom not in data["escoms"]:
@@ -139,9 +190,9 @@ def parse_kptcl_home_html(html_text: str) -> dict[str, Any]:
 
 
 def parse_kptcl_snapshot_html(html_text: str) -> dict[str, Any]:
-    """Parse Grid Frequency (Hz), Schedule vs. Actual drawal, CGS, and UI Deviation (MW)."""
+    """Parse Grid Frequency (Hz), Schedule vs. Actual drawal, CGS, NCEPs, ESCOMs, and UI Deviation (MW)."""
     soup = BeautifulSoup(html_text, "html.parser")
-    data: dict[str, Any] = {"freq_dropout_detected": False}
+    data: dict[str, Any] = {"freq_dropout_detected": False, "escoms": {}}
 
     def _record_freq(raw_val: float) -> None:
         if raw_val == 0.0 or not is_valid_grid_frequency(raw_val):
@@ -149,8 +200,123 @@ def parse_kptcl_snapshot_html(html_text: str) -> dict[str, Any]:
             return
         data.setdefault("grid_freq_hz", round(raw_val, 3))
 
+    table_rows: list[list[str]] = [
+        [_normalize_cell(c.get_text(" ", strip=True)) for c in row.find_all(["th", "td"])]
+        for row in soup.find_all("tr")
+    ]
+    consumed_rows: set[int] = set()
+
+    cgs_schedule_mw: float | None = None
+    cgs_actual_mw: float | None = None
+    cgs_ui_mw: float | None = None
+    escom_total_schedule_mw: float | None = None
+    escom_total_actual_mw: float | None = None
+    escom_total_ui_mw: float | None = None
+
+    # 1. Columnar tables on live KPTCL Snapshot.aspx:
+    #    (a) State Demand / CGS summary header row + numeric value row
+    #    (b) ESCOM LOADS table (ESCOM | SCHEDULE | ACTUAL | UI) with 5 ESCOMs + TOTAL row
+    for i, cells in enumerate(table_rows):
+        if i in consumed_rows or len(cells) < 4:
+            continue
+        lows = [c.lower() for c in cells]
+
+        # (a) State Demand / CGS columnar summary table
+        summary_tokens = sum(
+            1
+            for h in lows
+            if any(k in h for k in ("state gen", "cgs", "ncep", "total", "schedule", "actual")) or h == "ui"
+        )
+        if summary_tokens >= 4 and "escom" not in lows[0] and i + 1 < len(table_rows):
+            vals = table_rows[i + 1]
+            if len(vals) == len(cells):
+                nums = [_extract_number(v) for v in vals]
+                if sum(1 for n in nums if n is not None) >= 4:
+                    consumed_rows.add(i)
+                    consumed_rows.add(i + 1)
+                    for hdr, num in zip(lows, nums):
+                        if num is None:
+                            continue
+                        if "state gen" in hdr and 0.0 <= num <= 35000.0:
+                            data.setdefault("state_generation_mw", round(num, 1))
+                        elif ("ncep" in hdr or "renewable" in hdr) and 0.0 <= num <= 20000.0:
+                            data.setdefault("ncep_renewables_mw", round(num, 1))
+                        elif hdr == "cgs" and -5000.0 <= num <= 20000.0:
+                            data.setdefault("cgs_mw", round(num, 1))
+                        elif hdr == "total" and 1500.0 <= num <= 35000.0:
+                            data.setdefault("state_demand_mw", round(num, 1))
+                        elif "schedule" in hdr and 0.0 <= num <= 35000.0:
+                            cgs_schedule_mw = round(num, 1)
+                        elif "actual" in hdr and 0.0 <= num <= 35000.0:
+                            cgs_actual_mw = round(num, 1)
+                        elif hdr == "ui" and -5000.0 <= num <= 5000.0:
+                            cgs_ui_mw = round(num, 1)
+                    continue
+
+        # (b) ESCOM LOADS columnar table: ['ESCOM', 'SCHEDULE', 'ACTUAL', 'UI']
+        if "escom" in lows[0] and any("schedule" in h for h in lows) and any("actual" in h for h in lows):
+            sched_col = next((k for k, h in enumerate(lows) if "schedule" in h), None)
+            act_col = next((k for k, h in enumerate(lows) if "actual" in h), None)
+            ui_col = next((k for k, h in enumerate(lows) if h == "ui" or "deviation" in h), None)
+            consumed_rows.add(i)
+            for j in range(i + 1, len(table_rows)):
+                rcells = table_rows[j]
+                if not rcells:
+                    continue
+                first = rcells[0].upper()
+                if first in ESCOM_NAMES:
+                    consumed_rows.add(j)
+                    act_val = _extract_number(rcells[act_col]) if act_col is not None and act_col < len(rcells) else None
+                    if act_val is not None and 50.0 <= act_val <= 15000.0:
+                        data["escoms"][first] = round(act_val, 1)
+                        if first == "BESCOM":
+                            data.setdefault("bescom_mw", round(act_val, 1))
+                elif first == "TOTAL":
+                    consumed_rows.add(j)
+                    if sched_col is not None and sched_col < len(rcells):
+                        sv = _extract_number(rcells[sched_col])
+                        if sv is not None and 0.0 <= sv <= 35000.0:
+                            escom_total_schedule_mw = round(sv, 1)
+                    if act_col is not None and act_col < len(rcells):
+                        av = _extract_number(rcells[act_col])
+                        if av is not None and 0.0 <= av <= 35000.0:
+                            escom_total_actual_mw = round(av, 1)
+                    if ui_col is not None and ui_col < len(rcells):
+                        uv = _extract_number(rcells[ui_col])
+                        if uv is not None and -5000.0 <= uv <= 5000.0:
+                            escom_total_ui_mw = round(uv, 1)
+                    break
+                else:
+                    break
+
+    # Resolve schedule / actual / UI: prefer live CGS drawal when non-zero; fall back to live ESCOM TOTAL
+    # when CGS link reports a 0/0 telemetry dropout (common alongside 0.000 Hz on Snapshot.aspx).
+    cgs_live = (cgs_actual_mw is not None and cgs_actual_mw > 0.0) or (cgs_ui_mw is not None and cgs_ui_mw != 0.0)
+    if cgs_live:
+        if cgs_schedule_mw is not None:
+            data["schedule_mw"] = cgs_schedule_mw
+        if cgs_actual_mw is not None:
+            data["actual_drawal_mw"] = cgs_actual_mw
+        if cgs_ui_mw is not None:
+            data["ui_deviation_mw"] = cgs_ui_mw
+    elif escom_total_ui_mw is not None or (escom_total_actual_mw is not None and escom_total_actual_mw > 0.0):
+        if escom_total_schedule_mw is not None:
+            data["schedule_mw"] = escom_total_schedule_mw
+        if escom_total_actual_mw is not None:
+            data["actual_drawal_mw"] = escom_total_actual_mw
+        if escom_total_ui_mw is not None:
+            data["ui_deviation_mw"] = escom_total_ui_mw
+    else:
+        if cgs_schedule_mw is not None:
+            data["schedule_mw"] = cgs_schedule_mw
+        if cgs_actual_mw is not None:
+            data["actual_drawal_mw"] = cgs_actual_mw
+        if cgs_ui_mw is not None:
+            data["ui_deviation_mw"] = cgs_ui_mw
+
+    # 2. Key-value row parser for 2-column / inline rows not already consumed by columnar tables
     def _match_kv(label: str, val_str: str) -> None:
-        low = re.sub(r"\s+", " ", label).strip().lower()
+        low = _normalize_cell(label).lower()
         val = _extract_number(val_str)
         if val is None:
             return
@@ -163,6 +329,8 @@ def parse_kptcl_snapshot_html(html_text: str) -> dict[str, Any]:
                 data.setdefault("actual_drawal_mw", round(val, 1))
         elif "cgs" in low and -5000.0 <= val <= 20000.0:
             data.setdefault("cgs_mw", round(val, 1))
+        elif ("ncep" in low or "renewable" in low) and 0.0 <= val <= 20000.0:
+            data.setdefault("ncep_renewables_mw", round(val, 1))
         elif (
             "unscheduled" in low
             or re.search(r"\bui\b", low) is not None
@@ -175,22 +343,43 @@ def parse_kptcl_snapshot_html(html_text: str) -> dict[str, Any]:
         elif ("state demand" in low or "total demand" in low) and 1500.0 <= val <= 35000.0:
             data.setdefault("state_demand_mw", round(val, 1))
 
-    for row in soup.find_all("tr"):
-        cells = [c.get_text(" ", strip=True) for c in row.find_all(["th", "td"])]
+    for idx_row, cells in enumerate(table_rows):
+        if idx_row in consumed_rows:
+            continue
+        self_contained: set[int] = set()
+        for idx, cell in enumerate(cells):
+            kv = _split_inline_kv(cell)
+            if kv is not None:
+                _match_kv(kv[0], kv[1])
+                self_contained.add(idx)
         for idx in range(len(cells) - 1):
+            if idx in self_contained or (idx + 1) in self_contained:
+                continue
+            if _extract_number(cells[idx]) is not None:
+                continue
             _match_kv(cells[idx], cells[idx + 1])
 
-    flat = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
+    # 3. ASP.NET Label1 frequency element on Snapshot.aspx (e.g. <span id="Label1">0.000</span>)
+    if "grid_freq_hz" not in data and not data["freq_dropout_detected"]:
+        freq_el = soup.find(id="Label1")
+        if freq_el is not None:
+            raw_lbl_freq = _extract_number(freq_el.get_text(" ", strip=True))
+            if raw_lbl_freq is not None:
+                _record_freq(raw_lbl_freq)
+
+    flat = _normalize_cell(soup.get_text(" ", strip=True))
     if "grid_freq_hz" not in data:
         m = re.search(r"(?:Grid\s+)?Freq(?:uency)?\s*[:\-]?\s*(-?\d+(?:\.\d+)?)\s*(?:Hz)?", flat, flags=re.IGNORECASE)
         if m:
             _record_freq(float(m.group(1)))
 
+    # 4. Flat-text fallback (skipped for keys already extracted from columnar tables; requires separator
+    #    for short 'UI' token so columnar header text like 'SCHEDULE ACTUAL UI 3436' never mis-parses)
     for key, pattern, lo, hi in (
-        ("schedule_mw", r"Schedule(?:\s+Drawal)?\s*[:\-]?\s*([\d,]+(?:\.\d+)?)", 0.0, 35000.0),
-        ("actual_drawal_mw", r"Actual(?:\s+Drawal)?\s*[:\-]?\s*([\d,]+(?:\.\d+)?)", 0.0, 35000.0),
-        ("cgs_mw", r"\bCGS\b(?:\s+Drawal)?\s*[:\-]?\s*(-?[\d,]+(?:\.\d+)?)", -5000.0, 20000.0),
-        ("ui_deviation_mw", r"(?:Unscheduled\s+Interchange|\bUI\b(?:\s+Deviation)?)\s*[:\-]?\s*(-?[\d,]+(?:\.\d+)?)", -5000.0, 5000.0),
+        ("schedule_mw", r"Schedule(?:\s+Drawal)?\s*[:\-]\s*([\d,]+(?:\.\d+)?)", 0.0, 35000.0),
+        ("actual_drawal_mw", r"Actual(?:\s+Drawal)?\s*[:\-]\s*([\d,]+(?:\.\d+)?)", 0.0, 35000.0),
+        ("cgs_mw", r"\bCGS\b(?:\s+Drawal)?\s*[:\-]\s*(-?[\d,]+(?:\.\d+)?)", -5000.0, 20000.0),
+        ("ui_deviation_mw", r"(?:Unscheduled\s+Interchange|\bUI\b(?:\s+Deviation)?)\s*[:\-]\s*(-?[\d,]+(?:\.\d+)?)", -5000.0, 5000.0),
     ):
         if key not in data:
             m = re.search(pattern, flat, flags=re.IGNORECASE)
@@ -398,6 +587,10 @@ class KptclSldcCollector:
         self._last_snapshot: KptclGridSnapshot | None = None
         self._last_valid_freq_hz: float | None = None
 
+    def clear_cache(self) -> None:
+        self._last_poll_mono = 0.0
+        self._last_snapshot = None
+
     def _http_get(self, url: str) -> str | None:
         try:
             resp = requests.get(
@@ -521,6 +714,7 @@ class KptclSldcCollector:
             if has_live_signal:
                 ref = mongo_prev or _diurnal_kptcl_fallback(ts, self._last_valid_freq_hz)
                 escoms = dict(ref.escoms)
+                escoms.update(snap_data.get("escoms") or {})
                 escoms.update(home_data.get("escoms") or {})
 
                 bescom_mw = (
@@ -535,15 +729,34 @@ class KptclSldcCollector:
                     or snap_data.get("state_demand_mw")
                     or (round(sum(escoms.values()), 1) if len(escoms) >= 4 else ref.state_demand_mw)
                 )
-                state_gen = home_data.get("state_generation_mw", ref.state_generation_mw)
-                ncep = home_data.get("ncep_renewables_mw", ref.ncep_renewables_mw)
+                state_gen = (
+                    home_data.get("state_generation_mw")
+                    if home_data.get("state_generation_mw") is not None
+                    else snap_data.get("state_generation_mw", ref.state_generation_mw)
+                )
+                home_ncep = home_data.get("ncep_renewables_mw")
+                snap_ncep = snap_data.get("ncep_renewables_mw")
+                if home_ncep is not None and home_ncep > 0.0:
+                    ncep = home_ncep
+                elif snap_ncep is not None and snap_ncep > 0.0:
+                    ncep = snap_ncep
+                elif home_ncep is not None:
+                    ncep = home_ncep
+                elif snap_ncep is not None:
+                    ncep = snap_ncep
+                else:
+                    ncep = ref.ncep_renewables_mw
                 pavagada = home_data.get("pavagada_solar_mw", ref.pavagada_solar_mw)
 
-                raw_freq = snap_data.get("grid_freq_hz")
-                dropout_filtered = bool(snap_data.get("freq_dropout_detected", False))
+                raw_freq = snap_data.get("grid_freq_hz") or home_data.get("grid_freq_hz")
+                dropout_filtered = bool(
+                    snap_data.get("freq_dropout_detected", False)
+                    or home_data.get("freq_dropout_detected", False)
+                )
                 if is_valid_grid_frequency(raw_freq):
                     freq_hz = round(float(raw_freq), 3)
                     self._last_valid_freq_hz = freq_hz
+                    dropout_filtered = False
                 else:
                     # Sensor dropout (e.g. 0.000 Hz) -> retain last valid frequency reading
                     freq_hz = round(float(self._last_valid_freq_hz or ref.grid_freq_hz), 3)
@@ -551,7 +764,12 @@ class KptclSldcCollector:
                 schedule_mw = float(snap_data.get("schedule_mw", ref.schedule_mw))
                 actual_mw = float(snap_data.get("actual_drawal_mw", ref.actual_drawal_mw))
                 cgs_mw = float(snap_data.get("cgs_mw", ref.cgs_mw))
-                ui_mw = float(snap_data.get("ui_deviation_mw", round(actual_mw - schedule_mw, 1)))
+                raw_ui = (
+                    snap_data.get("ui_deviation_mw")
+                    if snap_data.get("ui_deviation_mw") is not None
+                    else home_data.get("ui_deviation_mw")
+                )
+                ui_mw = float(raw_ui if raw_ui is not None else round(actual_mw - schedule_mw, 1))
 
                 live_snap = KptclGridSnapshot(
                     timestamp=ts,
@@ -618,6 +836,11 @@ class OpenMeteoWeatherCollector:
         self._cache_key: tuple[tuple[str, float, float], ...] | None = None
         self._cache_expires_mono: float = 0.0
         self._cached_map: dict[str, WeatherPoint] | None = None
+
+    def clear_cache(self) -> None:
+        self._cache_key = None
+        self._cache_expires_mono = 0.0
+        self._cached_map = None
 
     def _load_last_live_from_mongo(
         self,
@@ -773,6 +996,21 @@ class OpenMeteoWeatherCollector:
             self._cached_map = dict(cached_mongo)
             self._cache_expires_mono = mono_now + 60.0
             return cached_mongo
+
+        if self._cached_map is not None and self._cache_key == coords:
+            return {
+                sid: WeatherPoint(
+                    substation_id=w.substation_id,
+                    lat=w.lat,
+                    lon=w.lon,
+                    temperature_c=w.temperature_c,
+                    relative_humidity_pct=w.relative_humidity_pct,
+                    wind_speed_kmh=w.wind_speed_kmh,
+                    status="CACHED",
+                    timestamp=w.timestamp,
+                )
+                for sid, w in self._cached_map.items()
+            }
 
         base_t, base_h, base_w = _diurnal_weather_fallback(ts)
         fallback: dict[str, WeatherPoint] = {}

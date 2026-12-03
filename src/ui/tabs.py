@@ -1,0 +1,1100 @@
+"""Focused renderers for the four ISA-101 ADMS Control Room tabs (L1 through L4)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+from scripts.run_realtime import get_control_state
+from src.alerts.incident_manager import (
+    ACTIVE_INCIDENT_STATUSES,
+    acknowledge_incident,
+    escalate_incident,
+    mark_fix_applied,
+)
+from src.alerts.verifier import verify_active_incidents
+from src.config import GridSettings
+from src.ui.components import (
+    render_equipment_faceplate,
+    render_external_telemetry_strip,
+    render_feedback_banner,
+    render_kpi_grid,
+    render_panel_header,
+)
+from src.ui.data import (
+    build_feeder_rollup_df,
+    execute_control_action,
+    get_live_collection_stats,
+    load_asset_telemetry_df,
+    load_benchmark_report_json,
+    load_benchmark_report_markdown,
+    send_test_ntfy_alert,
+)
+from src.ui.styles import (
+    PLOTLY_CONFIG,
+    RISK_LEVEL_COLORS,
+    RISK_LEVEL_ORDER,
+    apply_isa101_chart_layout,
+    human_bytes,
+)
+
+
+def _rerun_control_room() -> None:
+    """Rerun the active control-room fragment, falling back to full rerun outside fragment context."""
+    import streamlit as st
+    from streamlit.errors import StreamlitAPIException
+
+    try:
+        st.rerun(scope="fragment")
+    except StreamlitAPIException:
+        st.rerun()
+
+
+def render_tab_l1_overview(
+    *,
+    db: Any,
+    settings: GridSettings,
+    risk_df: Any,
+    filtered_risk: Any,
+    ordered_risk: Any,
+    kpis: dict[str, Any],
+    provenance: dict[str, Any],
+    operator_name: str,
+    source_mode: str,
+    can_trigger: bool,
+) -> None:
+    """Render L1 // SYSTEM OVERVIEW: external telemetry bar, 6 KPIs, dispatch, map & leaderboard."""
+    import pandas as pd
+    import plotly.express as px
+    import plotly.graph_objects as go
+    import streamlit as st
+
+    render_external_telemetry_strip(provenance)
+
+    n_subs = int(filtered_risk["substation_id"].nunique())
+    n_zones = int(filtered_risk["zone_type"].nunique())
+    max_oil = kpis["max_oil_temp_c"]
+    peak_load = float(kpis["peak_feeder_load_pct"])
+    render_kpi_grid(
+        [
+            {
+                "label": "Monitored Grid Assets",
+                "value": f"{kpis['total_assets']:,}",
+                "sub": f"{n_subs} Substations / {n_zones} Zones",
+                "tone": "normal",
+                "bar_pct": 100.0,
+            },
+            {
+                "label": "Assets in P1 / P2 Risk",
+                "value": f"{kpis['critical_high_assets']:,}",
+                "sub": f"{kpis['active_critical']} CRIT / {kpis['active_high']} HIGH",
+                "tone": (
+                    "critical"
+                    if kpis["active_critical"] > 0
+                    else "high"
+                    if kpis["active_high"] > 0
+                    else "normal"
+                ),
+                "bar_pct": (100.0 * kpis["critical_high_assets"] / max(1, kpis["total_assets"])),
+            },
+            {
+                "label": "Open Alarm Queue",
+                "value": f"{kpis['open_incidents']:,}",
+                "sub": (
+                    f"{kpis['escalated_incidents']} T2 / {kpis['verifying_incidents']} Verifying"
+                    if kpis["open_incidents"] > 0
+                    else "Queue Clear (0 Active)"
+                ),
+                "tone": (
+                    "critical"
+                    if kpis["escalated_incidents"] > 0
+                    else "high"
+                    if kpis["open_incidents"] > 0
+                    else "normal"
+                ),
+                "bar_pct": min(100.0, kpis["open_incidents"] * 12.5),
+            },
+            {
+                "label": "Peak Feeder Util %",
+                "value": f"{peak_load:.1f}%",
+                "sub": "Warn 85% / Rated 100%",
+                "tone": "critical" if peak_load >= 100.0 else "watch" if peak_load >= 85.0 else "accent",
+                "bar_pct": min(100.0, peak_load),
+            },
+            {
+                "label": "Max Oil Temp",
+                "value": f"{max_oil:.1f} °C" if max_oil is not None else "n/a",
+                "sub": "Limit 85.0 °C / Watch 72 °C",
+                "tone": (
+                    "critical"
+                    if (max_oil is not None and max_oil >= 95.0)
+                    else "watch"
+                    if (max_oil is not None and max_oil >= 85.0)
+                    else "normal"
+                ),
+                "bar_pct": min(100.0, (max_oil / 110.0) * 100.0) if max_oil is not None else 0.0,
+            },
+            {
+                "label": "Fleet Risk Index",
+                "value": f"{kpis['mean_risk_score']:.1f}",
+                "sub": f"Peak: {kpis['max_risk_score']:.1f} / 100",
+                "tone": (
+                    "critical"
+                    if kpis["max_risk_score"] >= 80.0
+                    else "high"
+                    if kpis["max_risk_score"] >= 65.0
+                    else "normal"
+                ),
+                "bar_pct": min(100.0, float(kpis["mean_risk_score"])),
+            },
+        ]
+    )
+
+    st.space("small")
+
+    # Fault & Mitigation Dispatch Bar
+    ctrl_state = get_control_state(db, settings)
+    current_mode = str(ctrl_state.get("scenario_mode", "normal"))
+    feeder_choices = sorted(risk_df["feeder_id"].dropna().unique().tolist())
+    default_target = ctrl_state.get("target_feeder_id")
+    default_idx = feeder_choices.index(default_target) if default_target in feeder_choices else 0
+    is_demo_mode = source_mode == "In-Memory Demo"
+
+    with st.container(border=True):
+        render_panel_header("FAULT & MITIGATION DISPATCH", "LIVE CONTROL STATE // MONGODB")
+        render_feedback_banner(st.session_state.get("l1_dispatch_feedback"))
+        d_mode, d_sel, d_b1, d_b2, d_b3, d_b4 = st.columns([1.15, 2.05, 1.1, 1.35, 1.35, 1.1])
+        mode_cls = (
+            "adms-pill-critical"
+            if current_mode == "overload_fault"
+            else "adms-pill-watch"
+            if current_mode == "crew_repair"
+            else "adms-pill-normal"
+        )
+        mode_lbl = (
+            "FAULT ACTIVE"
+            if current_mode == "overload_fault"
+            else "MITIGATION"
+            if current_mode == "crew_repair"
+            else "BASELINE"
+        )
+        d_mode.markdown(
+            f'<div style="padding-top:0.2rem;"><span class="adms-pill {mode_cls}">MODE: {mode_lbl}</span></div>',
+            unsafe_allow_html=True,
+        )
+        target_feeder = d_sel.selectbox(
+            "Target Bus / Feeder",
+            options=feeder_choices or ["FDR11-RES-01-01-01"],
+            index=default_idx if feeder_choices else 0,
+            label_visibility="collapsed",
+        )
+        if d_b1.button("Inject Fault", key="btn_dispatch_fault", disabled=not can_trigger, width="stretch"):
+            with st.spinner(f"Injecting overload fault on {target_feeder}..."):
+                execute_control_action(
+                    db,
+                    settings,
+                    scenario_mode="overload_fault",
+                    target_feeder=target_feeder,
+                    operator_name=operator_name,
+                    offline_only=is_demo_mode,
+                )
+            st.session_state["l1_dispatch_feedback"] = {
+                "tone": "critical",
+                "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                "message": f"FAULT INJECTED on {target_feeder} -- overload telemetry and alarms updated.",
+            }
+            _rerun_control_room()
+
+        if d_b2.button("Apply Mitigation", key="btn_dispatch_mitigate", disabled=not can_trigger, width="stretch"):
+            with st.spinner(f"Applying load transfer mitigation on {target_feeder}..."):
+                execute_control_action(
+                    db,
+                    settings,
+                    scenario_mode="crew_repair",
+                    target_feeder=target_feeder,
+                    operator_name=operator_name,
+                    offline_only=is_demo_mode,
+                )
+            st.session_state["l1_dispatch_feedback"] = {
+                "tone": "ok",
+                "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                "message": f"MITIGATION APPLIED on {target_feeder} -- awaiting consecutive normal verification windows.",
+            }
+            _rerun_control_room()
+
+        if d_b3.button("Restore Baseline", key="btn_dispatch_baseline", disabled=not can_trigger, width="stretch"):
+            with st.spinner("Restoring normal baseline dispatch..."):
+                execute_control_action(
+                    db,
+                    settings,
+                    scenario_mode="normal",
+                    target_feeder=None,
+                    operator_name=operator_name,
+                    offline_only=is_demo_mode,
+                )
+            st.session_state["l1_dispatch_feedback"] = {
+                "tone": "ok",
+                "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                "message": "BASELINE RESTORED -- grid_control_state set to normal.",
+            }
+            _rerun_control_room()
+
+        if d_b4.button("Run Verifier", key="btn_dispatch_verifier", disabled=not can_trigger, width="stretch"):
+            vres = verify_active_incidents(db, settings=settings)
+            st.session_state["l1_dispatch_feedback"] = {
+                "tone": "watch" if vres["escalated_count"] > 0 else "ok",
+                "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                "message": (
+                    f"VERIFIER COMPLETE -- checked={vres['checked_active']}, "
+                    f"auto_resolved={vres['auto_resolved_count']}, escalated={vres['escalated_count']}."
+                ),
+            }
+            _rerun_control_room()
+
+    st.space("small")
+
+    # 60 / 40 Visual Row: Bengaluru Geospatial Map + Zone Load & Risk Distribution
+    col_map, col_zone = st.columns([3, 2])
+    with col_map:
+        with st.container(border=True):
+            render_panel_header(
+                "GEOSPATIAL SUBSTATION & FEEDER RISK MAP",
+                f"BENGALURU GRID // {len(filtered_risk)} ASSETS",
+            )
+            map_df = filtered_risk.dropna(subset=["lat", "lon"]).copy()
+            if not map_df.empty:
+                map_df["marker_size"] = map_df["risk_score"].clip(lower=12.0)
+                map_df["priority_tag"] = map_df["risk_badge"]
+                map_df["oil_display"] = map_df["max_oil_temp_c"].apply(
+                    lambda v: f"{v:.1f} C" if pd.notna(v) else "N/A"
+                )
+                fig_map = px.scatter_map(
+                    map_df,
+                    lat="lat",
+                    lon="lon",
+                    color="risk_level",
+                    size="marker_size",
+                    size_max=20,
+                    hover_name="asset_id",
+                    hover_data={
+                        "priority_tag": True,
+                        "operator": True,
+                        "substation_id": True,
+                        "feeder_id": True,
+                        "max_utilization_pct": ":.1f",
+                        "oil_display": True,
+                        "risk_score": ":.1f",
+                        "lat": False,
+                        "lon": False,
+                        "marker_size": False,
+                        "risk_level": False,
+                    },
+                    labels={
+                        "priority_tag": "Priority",
+                        "operator": "Operator",
+                        "substation_id": "Substation",
+                        "feeder_id": "Feeder",
+                        "max_utilization_pct": "Load (%)",
+                        "oil_display": "Oil Temp",
+                        "risk_score": "Risk Score",
+                        "risk_level": "State",
+                    },
+                    color_discrete_map=RISK_LEVEL_COLORS,
+                    category_orders={"risk_level": list(RISK_LEVEL_ORDER)},
+                    map_style="carto-darkmatter",
+                    center={"lat": 12.9716, "lon": 77.5946},
+                    zoom=11,
+                )
+                fig_map.update_layout(
+                    template="plotly_dark",
+                    title=None,
+                    font=dict(family="IBM Plex Mono, monospace", size=11, color="#C9D1D9"),
+                    paper_bgcolor="rgba(0,0,0,0)",
+                    margin=dict(l=0, r=0, t=28, b=0),
+                    height=380,
+                    legend=dict(
+                        orientation="h",
+                        yanchor="bottom",
+                        y=1.01,
+                        xanchor="left",
+                        x=0.0,
+                        title_text="",
+                        bgcolor="rgba(0,0,0,0)",
+                    ),
+                )
+                st.plotly_chart(fig_map, width="stretch", config=PLOTLY_CONFIG)
+            else:
+                st.info("No valid substation/feeder coordinates available for active filters.")
+
+    with col_zone:
+        with st.container(border=True):
+            render_panel_header("ZONE LOAD & RISK DISTRIBUTION", "SCORE (0-100) / UTIL (%)")
+            zonal = (
+                filtered_risk.groupby("zone_type", as_index=False)
+                .agg(
+                    mean_risk=("risk_score", "mean"),
+                    max_risk=("risk_score", "max"),
+                    peak_load=("max_utilization_pct", "max"),
+                )
+                .sort_values("max_risk", ascending=False)
+            )
+            zonal["zone_label"] = zonal["zone_type"].str.upper()
+            fig_zone = go.Figure()
+            fig_zone.add_trace(
+                go.Bar(
+                    x=zonal["zone_label"],
+                    y=zonal["mean_risk"].round(1),
+                    name="Mean Risk",
+                    marker_color="#64748B",
+                    text=zonal["mean_risk"].round(1),
+                    textposition="outside",
+                )
+            )
+            fig_zone.add_trace(
+                go.Bar(
+                    x=zonal["zone_label"],
+                    y=zonal["max_risk"].round(1),
+                    name="Peak Risk",
+                    marker_color="#EA580C",
+                    text=zonal["max_risk"].round(1),
+                    textposition="outside",
+                )
+            )
+            fig_zone.add_trace(
+                go.Bar(
+                    x=zonal["zone_label"],
+                    y=zonal["peak_load"].round(1),
+                    name="Peak Load %",
+                    marker_color="#38BDF8",
+                    text=zonal["peak_load"].round(1),
+                    textposition="outside",
+                )
+            )
+            fig_zone.add_hline(y=85, line_dash="dot", line_color="#CA8A04", annotation_text="85% Warn")
+            fig_zone.add_hline(y=80, line_dash="dash", line_color="#DC2626", annotation_text="P1 Critical (80)")
+            fig_zone.update_layout(barmode="group")
+            apply_isa101_chart_layout(
+                fig_zone,
+                xaxis_title="Distribution Zone",
+                yaxis_title="Score / Utilization (%)",
+                height=380,
+            )
+            st.plotly_chart(fig_zone, width="stretch", config=PLOTLY_CONFIG)
+
+    st.space("small")
+
+    # Ranked Risk Leaderboard Table
+    with st.container(border=True):
+        l_hdr, l_sw = st.columns([3, 1.5])
+        with l_hdr:
+            render_panel_header("RANKED ASSET RISK LEADERBOARD", f"SORTED DESC // {len(ordered_risk)} ROWS")
+        board_view = l_sw.radio(
+            "Table Mode",
+            options=["Asset Leaderboard", "Feeder Rollup"],
+            horizontal=True,
+            label_visibility="collapsed",
+        )
+        if board_view == "Asset Leaderboard":
+            tbl = ordered_risk[
+                [
+                    "asset_id",
+                    "asset_type",
+                    "zone_type",
+                    "substation_id",
+                    "risk_badge",
+                    "risk_score",
+                    "max_utilization_pct",
+                    "max_oil_temp_c",
+                    "breaker_trips",
+                ]
+            ].copy()
+            tbl["asset_type"] = tbl["asset_type"].str.title()
+            tbl["zone_type"] = tbl["zone_type"].str.title()
+            st.dataframe(
+                tbl,
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "asset_id": st.column_config.TextColumn("Asset ID", width="medium"),
+                    "asset_type": st.column_config.TextColumn("Type", width="small"),
+                    "zone_type": st.column_config.TextColumn("Zone", width="small"),
+                    "substation_id": st.column_config.TextColumn("Substation", width="small"),
+                    "risk_badge": st.column_config.TextColumn("Priority", width="medium"),
+                    "risk_score": st.column_config.ProgressColumn(
+                        "Risk Score", min_value=0.0, max_value=100.0, format="%.1f"
+                    ),
+                    "max_utilization_pct": st.column_config.ProgressColumn(
+                        "Peak Load %", min_value=0.0, max_value=150.0, format="%.1f%%"
+                    ),
+                    "max_oil_temp_c": st.column_config.NumberColumn("Oil Temp (C)", format="%.1f"),
+                    "breaker_trips": st.column_config.NumberColumn("Trips", format="%d"),
+                },
+            )
+        else:
+            feeder_rollup = build_feeder_rollup_df(ordered_risk)
+            ftbl = feeder_rollup[
+                [
+                    "feeder_id",
+                    "substation_id",
+                    "zone_type",
+                    "risk_badge",
+                    "assets",
+                    "critical_assets",
+                    "high_assets",
+                    "max_risk_score",
+                    "peak_load_pct",
+                ]
+            ]
+            st.dataframe(
+                ftbl,
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "feeder_id": st.column_config.TextColumn("Feeder ID", width="medium"),
+                    "substation_id": st.column_config.TextColumn("Substation", width="small"),
+                    "zone_type": st.column_config.TextColumn("Zone", width="small"),
+                    "risk_badge": st.column_config.TextColumn("Priority", width="medium"),
+                    "assets": st.column_config.NumberColumn("Assets", format="%d"),
+                    "critical_assets": st.column_config.NumberColumn("P1 Crit", format="%d"),
+                    "high_assets": st.column_config.NumberColumn("P2 High", format="%d"),
+                    "max_risk_score": st.column_config.ProgressColumn(
+                        "Risk Score", min_value=0.0, max_value=100.0, format="%.1f"
+                    ),
+                    "peak_load_pct": st.column_config.ProgressColumn(
+                        "Peak Load %", min_value=0.0, max_value=150.0, format="%.1f%%"
+                    ),
+                },
+            )
+
+
+def render_tab_l2_diagnostics(
+    *,
+    db: Any,
+    settings: GridSettings,
+    ordered_risk: Any,
+    window_minutes: int,
+) -> None:
+    """Render L2 // FEEDER & ASSET DIAGNOSTICS: faceplate, risk breakdown, synchronized charts."""
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+    import streamlit as st
+
+    sel_c1, sel_c2 = st.columns([3.2, 1.2])
+    asset_options = ordered_risk["asset_id"].tolist()
+    asset_labels = {
+        row["asset_id"]: (
+            f"{row['risk_badge']}  |  {row['asset_id']}  |  Score {row['risk_score']:.1f}  "
+            f"({row['asset_type'].title()} / {row['zone_type'].title()})"
+        )
+        for _, row in ordered_risk.iterrows()
+    }
+    selected_asset = sel_c1.selectbox(
+        "Select Grid Asset",
+        options=asset_options,
+        format_func=lambda aid: asset_labels.get(aid, aid),
+    )
+    diag_lookback = sel_c2.selectbox(
+        "Active Lookback Window",
+        options=[30, 60, 90, 180],
+        index=[30, 60, 90, 180].index(window_minutes) if window_minutes in {30, 60, 90, 180} else 2,
+        format_func=lambda m: f"Last {m} min",
+    )
+    asset_info = ordered_risk[ordered_risk["asset_id"] == selected_asset].iloc[0]
+
+    with st.container(border=True):
+        render_panel_header(f"EQUIPMENT FACEPLATE // {asset_info['asset_id']}", str(asset_info["asset_name"]))
+        render_equipment_faceplate(asset_info)
+
+    st.space("small")
+
+    lvl = str(asset_info["risk_level"])
+    bd_col, dir_col = st.columns([1.35, 1.0])
+    with bd_col:
+        with st.container(border=True):
+            render_panel_header("EXPLAINABLE RISK SUB-SCORE BREAKDOWN", "SCALE 0-100")
+            sub_names = ["Power Quality / Faults", "Thermal Stress", "Load Utilization"]
+            sub_vals = [
+                float(asset_info["power_quality_penalty"]),
+                float(asset_info["thermal_stress_index"]),
+                float(asset_info["load_subscore"]),
+            ]
+            sub_colors = [
+                "#DC2626" if v >= 80 else "#EA580C" if v >= 65 else "#CA8A04" if v >= 40 else "#64748B"
+                for v in sub_vals
+            ]
+            fig_sub = go.Figure(
+                go.Bar(
+                    x=sub_vals,
+                    y=sub_names,
+                    orientation="h",
+                    marker_color=sub_colors,
+                    text=[f"{v:.1f}" for v in sub_vals],
+                    textposition="outside",
+                )
+            )
+            fig_sub.add_vline(x=80, line_dash="dash", line_color="#DC2626")
+            fig_sub.add_vline(x=65, line_dash="dot", line_color="#EA580C")
+            fig_sub.update_layout(xaxis_range=[0, 112])
+            apply_isa101_chart_layout(
+                fig_sub,
+                xaxis_title="Sub-Score (0-100)",
+                yaxis_title="",
+                height=210,
+                show_legend=False,
+            )
+            st.plotly_chart(fig_sub, width="stretch", config=PLOTLY_CONFIG)
+
+    with dir_col:
+        with st.container(border=True):
+            render_panel_header("OPERATOR ACTION DIRECTIVE", str(asset_info["risk_badge"]))
+            dir_cls = (
+                "adms-directive-critical"
+                if lvl == "CRITICAL"
+                else "adms-directive-high"
+                if lvl == "HIGH"
+                else "adms-directive-watch"
+                if lvl == "WATCH"
+                else ""
+            )
+            st.markdown(
+                f'<div class="adms-directive {dir_cls}"><strong>DIRECTIVE ({asset_info["risk_badge"]}):</strong><br/>{asset_info["recommended_action"]}</div>',
+                unsafe_allow_html=True,
+            )
+            st.space("small")
+            st.markdown("**Triggered Telemetry Signals**")
+            for reason in asset_info["triggered_reasons_list"]:
+                st.markdown(f"- `{reason}`")
+
+    st.space("small")
+
+    tdf = load_asset_telemetry_df(db, settings, selected_asset, lookback_minutes=int(diag_lookback))
+    if tdf.empty:
+        st.info(f"No telemetry readings found in grid_telemetry for {selected_asset}.")
+        return
+
+    x_range = [tdf["timestamp"].min(), tdf["timestamp"].max()]
+    t_col1, t_col2 = st.columns(2)
+
+    with t_col1:
+        with st.container(border=True):
+            render_panel_header("ACTIVE LOAD VS. RATED CAPACITY", f"kW // LAST {diag_lookback}M ({len(tdf)} PTS)")
+            rated_kva = float(asset_info["rated_kva"])
+            fig_load = go.Figure()
+            fig_load.add_trace(
+                go.Scatter(
+                    x=tdf["timestamp"],
+                    y=tdf["load_kw"],
+                    mode="lines",
+                    name="Active Load (kW)",
+                    line=dict(color="#38BDF8", width=2.0),
+                    fill="tozeroy",
+                    fillcolor="rgba(56, 189, 248, 0.08)",
+                )
+            )
+            trips = tdf[tdf["event_flag"] == "BREAKER_TRIP"]
+            if not trips.empty:
+                fig_load.add_trace(
+                    go.Scatter(
+                        x=trips["timestamp"],
+                        y=trips["load_kw"],
+                        mode="markers",
+                        name="Breaker Trip",
+                        marker=dict(color="#DC2626", size=9, symbol="x"),
+                    )
+                )
+            fig_load.add_hline(
+                y=rated_kva,
+                line_dash="dash",
+                line_color="#DC2626",
+                annotation_text=f"100% Rated ({rated_kva:,.0f} kVA)",
+                annotation_position="top left",
+            )
+            fig_load.add_hline(
+                y=0.85 * rated_kva,
+                line_dash="dot",
+                line_color="#CA8A04",
+                annotation_text=f"85% Warning ({0.85 * rated_kva:,.0f} kVA)",
+                annotation_position="bottom left",
+            )
+            apply_isa101_chart_layout(fig_load, yaxis_title="Load (kW)", height=330, x_range=x_range)
+            st.plotly_chart(fig_load, width="stretch", config=PLOTLY_CONFIG)
+
+    with t_col2:
+        with st.container(border=True):
+            render_panel_header("OIL & AMBIENT TEMPERATURE VS. THERMAL LIMIT", f"DEG C // LAST {diag_lookback}M")
+            oil_limit = float(asset_info["max_oil_temp_limit_c"])
+            if tdf["oil_temp_c"].dropna().empty:
+                st.info(
+                    f"Asset {selected_asset} ({asset_info['asset_type']}) has no oil temperature sensor. "
+                    "Select a transformer or substation to inspect thermal curves."
+                )
+            else:
+                thermal_df = tdf.dropna(subset=["oil_temp_c"]).copy()
+                fig_oil = go.Figure()
+                fig_oil.add_trace(
+                    go.Scatter(
+                        x=thermal_df["timestamp"],
+                        y=thermal_df["oil_temp_c"],
+                        mode="lines",
+                        name="Top-Oil Temp (C)",
+                        line=dict(color="#EA580C", width=2.0),
+                    )
+                )
+                if thermal_df["ambient_temp_c"].notna().any():
+                    fig_oil.add_trace(
+                        go.Scatter(
+                            x=thermal_df["timestamp"],
+                            y=thermal_df["ambient_temp_c"],
+                            mode="lines",
+                            name="Ambient Temp (C)",
+                            line=dict(color="#8B949E", width=1.6, dash="dot"),
+                        )
+                    )
+                fig_oil.add_hline(
+                    y=oil_limit,
+                    line_dash="dash",
+                    line_color="#DC2626",
+                    annotation_text=f"IEC Max Limit ({oil_limit:.0f} C)",
+                    annotation_position="top left",
+                )
+                fig_oil.add_hline(
+                    y=0.85 * oil_limit,
+                    line_dash="dot",
+                    line_color="#CA8A04",
+                    annotation_text=f"85% Watch ({0.85 * oil_limit:.1f} C)",
+                    annotation_position="bottom left",
+                )
+                apply_isa101_chart_layout(fig_oil, yaxis_title="Temperature (C)", height=330, x_range=x_range)
+                st.plotly_chart(fig_oil, width="stretch", config=PLOTLY_CONFIG)
+
+    st.space("small")
+
+    with st.container(border=True):
+        render_panel_header("VOLTAGE PROFILE & POWER FACTOR VS. IEC BANDS", f"P.U. / COS PHI // LAST {diag_lookback}M")
+        fig_pq = make_subplots(specs=[[{"secondary_y": True}]])
+        fig_pq.add_trace(
+            go.Scatter(
+                x=tdf["timestamp"],
+                y=tdf["voltage_pu"],
+                mode="lines",
+                name="Voltage (p.u.)",
+                line=dict(color="#94A3B8", width=2.0),
+            ),
+            secondary_y=False,
+        )
+        if tdf["power_factor"].notna().any():
+            fig_pq.add_trace(
+                go.Scatter(
+                    x=tdf["timestamp"],
+                    y=tdf["power_factor"],
+                    mode="lines",
+                    name="Power Factor",
+                    line=dict(color="#38BDF8", width=1.8, dash="dash"),
+                ),
+                secondary_y=True,
+            )
+        fig_pq.add_hrect(y0=0.95, y1=1.05, fillcolor="rgba(100, 116, 139, 0.12)", line_width=0, secondary_y=False)
+        fig_pq.add_hline(
+            y=0.95,
+            line_dash="dot",
+            line_color="#CA8A04",
+            annotation_text="0.95 p.u. Low Limit",
+            annotation_position="bottom left",
+            secondary_y=False,
+        )
+        fig_pq.add_hline(
+            y=1.05,
+            line_dash="dot",
+            line_color="#CA8A04",
+            annotation_text="1.05 p.u. High Limit",
+            annotation_position="top left",
+            secondary_y=False,
+        )
+        if tdf["power_factor"].notna().any():
+            fig_pq.add_hline(
+                y=0.85,
+                line_dash="dash",
+                line_color="#EA580C",
+                annotation_text="0.85 PF Limit",
+                annotation_position="bottom right",
+                secondary_y=True,
+            )
+        apply_isa101_chart_layout(fig_pq, yaxis_title="Voltage (p.u.)", height=300, x_range=x_range)
+        fig_pq.update_yaxes(title_text="Voltage (p.u.)", secondary_y=False, gridcolor="#1E293B")
+        fig_pq.update_yaxes(title_text="Power Factor", range=[0.5, 1.05], secondary_y=True, showgrid=False)
+        st.plotly_chart(fig_pq, width="stretch", config=PLOTLY_CONFIG)
+
+
+def render_tab_l3_alarms(
+    *,
+    db: Any,
+    settings: GridSettings,
+    filtered_incidents: Any,
+    operator_name: str,
+) -> None:
+    """Render L3 // ALARM LEDGER & VERIFICATION: ISA-18.2 counters, queue, operator actions & ntfy."""
+    import streamlit as st
+
+    status_series = (
+        filtered_incidents["status"]
+        if (not filtered_incidents.empty and "status" in filtered_incidents.columns)
+        else None
+    )
+    open_n = int((status_series == "OPEN").sum()) if status_series is not None else 0
+    ack_n = int((status_series == "ACKNOWLEDGED").sum()) if status_series is not None else 0
+    ver_n = int((status_series == "VERIFYING").sum()) if status_series is not None else 0
+    esc_n = int((status_series == "ESCALATED").sum()) if status_series is not None else 0
+    res_n = int((status_series == "RESOLVED").sum()) if status_series is not None else 0
+    auto_res = (
+        int(((status_series == "RESOLVED") & (filtered_incidents["auto_verified"] == True)).sum())  # noqa: E712
+        if status_series is not None and "auto_verified" in filtered_incidents.columns
+        else 0
+    )
+
+    total_inc = max(1, open_n + ack_n + ver_n + esc_n + res_n)
+    render_kpi_grid(
+        [
+            {
+                "label": "OPEN",
+                "value": f"{open_n:,}",
+                "sub": "Awaiting Operator Ack",
+                "tone": "critical" if open_n > 0 else "normal",
+                "bar_pct": (100.0 * open_n / total_inc),
+            },
+            {
+                "label": "ACKNOWLEDGED",
+                "value": f"{ack_n:,}",
+                "sub": "Assigned to Crew / Op",
+                "tone": "high" if ack_n > 0 else "normal",
+                "bar_pct": (100.0 * ack_n / total_inc),
+            },
+            {
+                "label": "VERIFYING",
+                "value": f"{ver_n:,}",
+                "sub": f"Target: {settings.verify_consecutive_windows} Normal Windows",
+                "tone": "accent" if ver_n > 0 else "normal",
+                "bar_pct": (100.0 * ver_n / total_inc),
+            },
+            {
+                "label": "ESCALATED [T2]",
+                "value": f"{esc_n:,}",
+                "sub": "Control Room Manager" if esc_n > 0 else "No Tier-2 Escalations",
+                "tone": "critical" if esc_n > 0 else "normal",
+                "bar_pct": (100.0 * esc_n / total_inc),
+            },
+            {
+                "label": "RESOLVED [AUTO]",
+                "value": f"{res_n:,}",
+                "sub": f"{auto_res} Auto-Verified Closures",
+                "tone": "accent" if auto_res > 0 else "normal",
+                "bar_pct": (100.0 * res_n / total_inc),
+            },
+        ]
+    )
+
+    st.space("small")
+
+    with st.container(border=True):
+        render_panel_header("ISA-18.2 ALARM QUEUE & VERIFICATION LEDGER", f"{len(filtered_incidents)} RECORD(S)")
+        if filtered_incidents.empty:
+            st.info("No alarm records match the active topology filters.")
+        else:
+            inc_cols = [
+                c
+                for c in [
+                    "status_badge",
+                    "risk_badge",
+                    "incident_id",
+                    "asset_id",
+                    "feeder_id",
+                    "zone_type",
+                    "risk_score",
+                    "tier_label",
+                    "verification_progress",
+                    "auto_verified",
+                    "acknowledged_by",
+                    "fix_applied_by",
+                    "triggered_reasons",
+                ]
+                if c in filtered_incidents.columns
+            ]
+            inc_display = filtered_incidents[inc_cols].copy()
+            if "zone_type" in inc_display.columns:
+                inc_display["zone_type"] = inc_display["zone_type"].astype(str).str.title()
+            st.dataframe(
+                inc_display,
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "status_badge": st.column_config.TextColumn("State", width="medium"),
+                    "risk_badge": st.column_config.TextColumn("Priority", width="medium"),
+                    "incident_id": st.column_config.TextColumn("Incident ID", width="medium"),
+                    "asset_id": st.column_config.TextColumn("Asset ID", width="medium"),
+                    "feeder_id": st.column_config.TextColumn("Feeder", width="medium"),
+                    "zone_type": st.column_config.TextColumn("Zone", width="small"),
+                    "risk_score": st.column_config.ProgressColumn(
+                        "Risk Score", min_value=0.0, max_value=100.0, format="%.1f"
+                    ),
+                    "tier_label": st.column_config.TextColumn("Escalation Tier", width="small"),
+                    "verification_progress": st.column_config.TextColumn("Verification", width="small"),
+                    "auto_verified": st.column_config.CheckboxColumn("Auto-Verified"),
+                    "acknowledged_by": st.column_config.TextColumn("Acknowledged By"),
+                    "fix_applied_by": st.column_config.TextColumn("Fix Applied By"),
+                    "triggered_reasons": st.column_config.TextColumn("Root Cause", width="large"),
+                },
+            )
+
+    st.space("small")
+
+    render_feedback_banner(st.session_state.get("l3_action_feedback"))
+    resp_col, push_col = st.columns([1.45, 1.0])
+    with resp_col:
+        with st.container(border=True):
+            render_panel_header("OPERATOR RESPONSE PANEL", f"OPERATOR // {operator_name}")
+            active_ids = (
+                filtered_incidents.loc[
+                    filtered_incidents["status"].isin(list(ACTIVE_INCIDENT_STATUSES)),
+                    "incident_id",
+                ].tolist()
+                if (not filtered_incidents.empty and "status" in filtered_incidents.columns)
+                else []
+            )
+            if active_ids:
+                chosen_inc = st.selectbox("Select Active Incident", options=active_ids)
+                rb1, rb2, rb3 = st.columns(3)
+                if rb1.button("Acknowledge", key="btn_l3_ack", width="stretch"):
+                    ok = acknowledge_incident(db, chosen_inc, operator_name, settings)
+                    st.session_state["l3_action_feedback"] = {
+                        "tone": "ok" if ok else "watch",
+                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "message": (
+                            f"ACKNOWLEDGED {chosen_inc} by {operator_name}."
+                            if ok
+                            else f"NO CHANGE -- {chosen_inc} is already acknowledged or verifying."
+                        ),
+                    }
+                    _rerun_control_room()
+                if rb2.button("Mark Fix Applied", key="btn_l3_fix", width="stretch"):
+                    ok = mark_fix_applied(db, chosen_inc, operator_name, settings)
+                    st.session_state["l3_action_feedback"] = {
+                        "tone": "ok" if ok else "watch",
+                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "message": (
+                            f"VERIFYING {chosen_inc} -- fix logged by {operator_name}; awaiting {settings.verify_consecutive_windows} normal windows."
+                            if ok
+                            else f"NO CHANGE -- {chosen_inc} could not transition to VERIFYING."
+                        ),
+                    }
+                    _rerun_control_room()
+                if rb3.button("Escalate to Tier 2", key="btn_l3_escalate", width="stretch"):
+                    ok = escalate_incident(
+                        db,
+                        chosen_inc,
+                        operator_name,
+                        reason="Manual escalation from ADMS L3 response panel",
+                        settings=settings,
+                    )
+                    st.session_state["l3_action_feedback"] = {
+                        "tone": "critical" if ok else "watch",
+                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "message": (
+                            f"ESCALATED [T2] {chosen_inc} by {operator_name} -- Control Room Manager alerted."
+                            if ok
+                            else f"NO CHANGE -- {chosen_inc} is already escalated or resolved."
+                        ),
+                    }
+                    _rerun_control_room()
+            else:
+                st.info("No active incidents require operator acknowledgement.")
+
+    with push_col:
+        with st.container(border=True):
+            render_panel_header("MOBILE PUSH VERIFICATION (NTFY)", settings.ntfy_base_url)
+            ntfy_topic_input = st.text_input(
+                "Target ntfy Topic",
+                value=settings.ntfy_tier1_topic,
+                help=f"Server: {settings.ntfy_base_url}",
+            )
+            send_live_http = st.toggle("Live HTTP Push (disable for dry-run)", value=settings.ntfy_enabled)
+            if st.button("Send Test Phone Alert (ntfy)", key="btn_l3_ntfy", width="stretch"):
+                res = send_test_ntfy_alert(settings, topic=ntfy_topic_input, live_push=send_live_http)
+                if res.get("delivered"):
+                    mode_lbl = "DRY-RUN" if res.get("dry_run") else f"HTTP {res.get('status_code', 200)}"
+                    st.session_state["l3_action_feedback"] = {
+                        "tone": "ok",
+                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "message": (
+                            f"NTFY DELIVERED ({mode_lbl}) -> {res['url']} "
+                            f"[Priority={res['priority']}, ActionButtons={res['has_actions']}]"
+                        ),
+                    }
+                else:
+                    st.session_state["l3_action_feedback"] = {
+                        "tone": "critical",
+                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "message": f"NTFY FAILED -> {res.get('url')}: {res.get('error', 'unknown error')}",
+                    }
+                _rerun_control_room()
+
+
+def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
+    """Render L4 // MONGODB DATA ENGINE & BENCHMARKS: live collStats, IXSCAN chart, report."""
+    import pandas as pd
+    import plotly.graph_objects as go
+    import streamlit as st
+
+    stats = get_live_collection_stats(db, settings)
+    ts_stats = stats["telemetry"]
+    bench_json = load_benchmark_report_json()
+    comparisons = (
+        bench_json.get("index_benchmarks", {}).get("comparisons", [])
+        if isinstance(bench_json, dict)
+        else []
+    )
+    max_reduction = max((float(q.get("docs_examined_reduction_pct", 0.0)) for q in comparisons), default=0.0)
+    best_speedup = max((float(q.get("wall_speedup_x", 1.0)) for q in comparisons), default=1.0)
+    peak_ingest = float(bench_json.get("peak_ingest_docs_per_second", 0.0)) if isinstance(bench_json, dict) else 0.0
+
+    mode_note = "LIVE COLLSTATS / DBSTATS" if stats["is_live_collstats"] else "ESTIMATED (IN-MEMORY DEMO)"
+    st.caption(
+        f"Telemetry Storage Engine: {mode_note}  |  Database: {settings.mongodb_db}  |  "
+        f"Stream Mode: {stats['change_stream_status']}"
+    )
+
+    ratio_val = ts_stats.get("compression_ratio")
+    b_lbl = (
+        f"{ts_stats['bucket_count']:,} TS Buckets"
+        if ts_stats.get("bucket_count") is not None
+        else "Time Series Storage"
+    )
+    render_kpi_grid(
+        [
+            {
+                "label": "Telemetry Documents",
+                "value": f"{ts_stats.get('documents', 0):,}",
+                "sub": b_lbl,
+                "tone": "accent",
+                "bar_pct": 100.0,
+            },
+            {
+                "label": "Compressed vs. Raw",
+                "value": human_bytes(ts_stats.get("storage_size_bytes")),
+                "sub": f"Raw Logical: {human_bytes(ts_stats.get('logical_size_bytes'))}",
+                "tone": "normal",
+                "bar_pct": min(100.0, (100.0 / ratio_val) if (ratio_val and ratio_val > 0) else 50.0),
+            },
+            {
+                "label": "TS Compression Ratio",
+                "value": f"{ratio_val:.2f}x" if ratio_val is not None else "n/a",
+                "sub": f"Index Size: {human_bytes(ts_stats.get('index_size_bytes'))}",
+                "tone": "accent" if (ratio_val or 0) >= 1.2 else "normal",
+                "bar_pct": min(100.0, (ratio_val or 0.0) * 20.0),
+            },
+            {
+                "label": "IXSCAN Scan Reduction",
+                "value": f"{max_reduction:.1f}%" if comparisons else "n/a",
+                "sub": f"Peak Wall Speedup: {best_speedup:.2f}x (COLLSCAN -> IXSCAN)",
+                "tone": "accent" if max_reduction >= 50.0 else "normal",
+                "bar_pct": max_reduction,
+            },
+            {
+                "label": "Peak Ingest Throughput",
+                "value": f"{peak_ingest:,.0f}/s" if peak_ingest > 0 else "n/a",
+                "sub": "500k Scale Batch-5000 Benchmark",
+                "tone": "normal",
+                "bar_pct": min(100.0, (peak_ingest / 50000.0) * 100.0) if peak_ingest > 0 else 0.0,
+            },
+            {
+                "label": "Active Indexes & Stream",
+                "value": f"{stats['total_active_indexes']:,} IDX",
+                "sub": "REPLICA SET" if "NATIVE" in stats["change_stream_status"] else "POLL FALLBACK",
+                "tone": "normal",
+                "bar_pct": 100.0,
+            },
+        ]
+    )
+
+    st.space("small")
+
+    with st.container(border=True):
+        render_panel_header("LIVE MONGODB COLLECTION FOOTPRINT", f"DB // {settings.mongodb_db}")
+        coll_rows = [
+            {
+                "Collection": r["collection"],
+                "Storage Type": r["kind"],
+                "Documents": r["documents"],
+                "Raw Logical Size": human_bytes(r["logical_size_bytes"]),
+                "Compressed Storage": human_bytes(r["storage_size_bytes"]),
+                "Index Size": human_bytes(r["index_size_bytes"]),
+                "Indexes": r["index_count"],
+                "Compression": f"{r['compression_ratio']:.2f}x" if r["compression_ratio"] else "--",
+            }
+            for r in stats["collections"]
+        ]
+        st.dataframe(pd.DataFrame(coll_rows), width="stretch", hide_index=True)
+
+    st.space("small")
+
+    if comparisons:
+        with st.container(border=True):
+            render_panel_header(
+                "INDEX IMPACT: EXAMINED DOCUMENTS / BUCKETS (COLLSCAN VS. IXSCAN)",
+                "MONGODB EXPLAIN('EXECUTIONSTATS')",
+            )
+            qb_rows = []
+            for q in comparisons:
+                before_ex = q.get("before", {}).get("totalDocsExamined")
+                after_ex = q.get("after", {}).get("totalDocsExamined")
+                if before_ex is not None and after_ex is not None:
+                    qb_rows.append(
+                        {
+                            "workload": q.get("id", q.get("title", "Query")),
+                            "before": int(before_ex),
+                            "after": int(after_ex),
+                            "reduction_pct": float(q.get("docs_examined_reduction_pct", 0.0)),
+                        }
+                    )
+            if qb_rows:
+                qb_df = pd.DataFrame(qb_rows)
+                fig_idx = go.Figure()
+                fig_idx.add_trace(
+                    go.Bar(
+                        x=qb_df["workload"],
+                        y=qb_df["before"],
+                        name="Before Index (COLLSCAN / CLUSTERED)",
+                        marker_color="#DC2626",
+                        text=qb_df["before"],
+                        textposition="outside",
+                    )
+                )
+                fig_idx.add_trace(
+                    go.Bar(
+                        x=qb_df["workload"],
+                        y=qb_df["after"],
+                        name="After Compound Index (IXSCAN)",
+                        marker_color="#38BDF8",
+                        text=[f"{a} (-{r:.0f}%)" for a, r in zip(qb_df["after"], qb_df["reduction_pct"])],
+                        textposition="outside",
+                    )
+                )
+                fig_idx.update_layout(barmode="group")
+                apply_isa101_chart_layout(
+                    fig_idx,
+                    xaxis_title="Benchmark Workload",
+                    yaxis_title="Docs / Buckets Examined",
+                    height=340,
+                )
+                st.plotly_chart(fig_idx, width="stretch", config=PLOTLY_CONFIG)
+
+        st.space("small")
+
+    with st.container(border=True):
+        render_panel_header("BIG DATA BENCHMARK REPORT", "reports/benchmark_report.md")
+        report_md = load_benchmark_report_markdown()
+        if report_md:
+            st.markdown(report_md)
+        else:
+            st.info(
+                "Benchmark report not found. Generate it with: "
+                "python -m scripts.benchmarks.benchmark_ingest_agg"
+            )

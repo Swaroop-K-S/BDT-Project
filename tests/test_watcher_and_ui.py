@@ -451,12 +451,16 @@ def test_scada_ui_bugfixes_connectivity_kpis_lookback_reset_and_stats(
     assert dashboard.format_incident_badge("ESCALATED") == "ESCALATED [T2]"
     assert dashboard.format_incident_badge("RESOLVED", auto_verified=True) == "RESOLVED [AUTO]"
 
-    # Strict ISA-101 zero-emoji guarantee across the entire dashboard source file
+    # Strict ISA-101 zero-emoji guarantee across all src/ui/*.py modules
     import re
 
-    dash_source = Path(dashboard.__file__).read_text(encoding="utf-8")
-    emoji_matches = re.findall(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", dash_source)
-    assert emoji_matches == [], f"Found forbidden emoji characters in dashboard.py: {emoji_matches}"
+    ui_dir = Path(dashboard.__file__).resolve().parent
+    ui_files = sorted(ui_dir.glob("*.py"))
+    assert len(ui_files) >= 5
+    for ui_file in ui_files:
+        ui_source = ui_file.read_text(encoding="utf-8")
+        emoji_matches = re.findall(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", ui_source)
+        assert emoji_matches == [], f"Found forbidden emoji characters in {ui_file.name}: {emoji_matches}"
 
     assert kpis["max_oil_temp_c"] == 96.0
 

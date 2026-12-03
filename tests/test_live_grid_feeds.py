@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -10,11 +11,12 @@ import pytest
 import requests
 
 from scripts.run_realtime import ensure_realtime_bootstrap, run_realtime_cycle, set_control_state
+from scripts.seed_topology import main as seed_topology_main
 from scripts.seed_topology import seed_topology
 from src.config import GridSettings
 from src.db.collections import initialize_collections
 from src.db.connection import get_external_feeds_collection, get_telemetry_collection
-from src.ingest import live_grid_feeds
+from src.ingest import live_grid_feeds, osm_topology
 from src.ingest.live_grid_feeds import (
     KPTCL_BESCOM_URL,
     KPTCL_HOME_URL,
@@ -28,7 +30,13 @@ from src.ingest.live_grid_feeds import (
     parse_kptcl_maxmin_voltage_html,
     parse_kptcl_snapshot_html,
 )
-from src.ingest.osm_topology import build_osm_hierarchical_topology, fetch_osm_bengaluru_substations
+from src.ingest.osm_topology import (
+    BENGALURU_BBOX,
+    build_osm_hierarchical_topology,
+    fetch_osm_bengaluru_substations,
+    parse_voltage_kv,
+)
+from src.ingest.simulator import compute_ieee_c5791_top_oil_temp
 from src.ui import dashboard
 
 
@@ -360,3 +368,163 @@ def test_live_kptcl_hybrid_cycle_external_context_fault_override_and_dashboard_b
     assert c3["data_origins"].get("CACHED_LIVE_FALLBACK", 0) == len(assets)
     assert c3["external_feeds"]["feed_status"] == "CACHED"
     assert c3["external_feeds"]["bescom_mw"] == 5120.0
+
+
+def test_osm_overpass_fetch_cache_offline_fallback_and_ieee_c5791_physics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. IEEE C57.91 top-oil thermal physics sanity checks
+    cool_low = compute_ieee_c5791_top_oil_temp(25.0, 0.5, wind_speed_kmh=12.0)
+    hot_high = compute_ieee_c5791_top_oil_temp(36.0, 1.15, wind_speed_kmh=4.0)
+    windy = compute_ieee_c5791_top_oil_temp(32.0, 0.85, wind_speed_kmh=18.0)
+    calm = compute_ieee_c5791_top_oil_temp(32.0, 0.85, wind_speed_kmh=2.0)
+    assert hot_high > cool_low + 35.0
+    assert windy < calm
+
+    # 2. Overpass API mock -> live parse, cache write, and timeout fallback
+    overpass_payload = {
+        "elements": [
+            {
+                "type": "way",
+                "id": 1001,
+                "center": {"lat": 13.0285, "lon": 77.5196},
+                "tags": {
+                    "power": "substation",
+                    "name": "Peenya 220/66kV Receiving Station",
+                    "operator": "KPTCL",
+                    "voltage": "220000;66000",
+                },
+            },
+            {
+                "type": "node",
+                "id": 2002,
+                "lat": 12.9352,
+                "lon": 77.6245,
+                "tags": {
+                    "power": "substation",
+                    "name": "Koramangala 66/11kV BESCOM Station",
+                    "operator": "BESCOM",
+                    "voltage": "66000;11000",
+                },
+            },
+            {
+                "type": "way",
+                "id": 3003,
+                "center": {"lat": 12.9299, "lon": 77.5824},
+                "tags": {
+                    "power": "substation",
+                    "name": "Jayanagar 110/66kV Substation",
+                    "operator": "KPTCL",
+                    "voltage": "110000",
+                },
+            },
+        ]
+    }
+    cache_file = tmp_path / "bengaluru_osm_substations.json"
+    monkeypatch.setattr(
+        osm_topology.requests,
+        "post",
+        lambda *args, **kwargs: _resp(json_data=overpass_payload),
+    )
+
+    subs, source = fetch_osm_bengaluru_substations(cache_path=cache_file)
+    assert source == "osm_overpass_live"
+    assert len(subs) == 3
+    assert cache_file.exists()
+    assert parse_voltage_kv("220000;66000") == 220.0
+    assert parse_voltage_kv("66kV") == 66.0
+
+    # Timeout falls back cleanly to cached JSON
+    monkeypatch.setattr(
+        osm_topology.requests,
+        "post",
+        lambda *a, **kw: (_ for _ in ()).throw(requests.Timeout("Overpass timeout")),
+    )
+    cached_subs, cached_src = fetch_osm_bengaluru_substations(cache_path=cache_file)
+    assert cached_src == "osm_bengaluru_cached"
+    assert len(cached_subs) == 3
+
+    assets = build_osm_hierarchical_topology(cached_subs, max_substations=3, seed=42)
+    assert len(assets) > 15
+    assert all(a.topology_source == "osm_bengaluru" for a in assets)
+    for a in assets:
+        lon, lat = a.location.coordinates
+        assert BENGALURU_BBOX[0] - 0.05 <= lat <= BENGALURU_BBOX[2] + 0.05
+        assert BENGALURU_BBOX[1] - 0.05 <= lon <= BENGALURU_BBOX[3] + 0.05
+
+    rc = seed_topology_main(
+        [
+            "--real-osm",
+            "--offline-only",
+            "--osm-cache-path",
+            str(cache_file),
+            "--max-substations",
+            "3",
+            "--init-collections",
+            "--verify-idempotency",
+            "--in-memory",
+        ]
+    )
+    assert rc == 0
+
+
+def test_kptcl_live_dom_ncep_renewables_pavagada_escoms_and_columnar_ui() -> None:
+    """Verify exact live kptclsldc.in & Snapshot.aspx DOM parsing (inline cells + columnar tables)."""
+    real_home_html = """
+    <html><body><table>
+      <tr><td>03/12/2026 09:48</td></tr>
+      <tr><td>FREQUENCY : <span id="Label1">0.000</span></td><td>STATE UI : <span id="Label12">0</span></td></tr>
+      <tr><td>STATE DEMAND</td><td><span id="Label5">16487</span></td></tr>
+      <tr><td>STATE GENERATION</td><td><span id="Label2">3436</span></td></tr>
+      <tr><td>CGS</td><td><span id="Label3">0</span></td></tr>
+      <tr><td>NCEP GENERATION</td><td><span id="Label4">6697</span></td></tr>
+      <tr><td>BESCOM: <span id="Label7">7473</span></td></tr>
+      <tr><td>HESCOM : <span id="Label8">2616</span></td><td>GESCOM &nbsp;: <span id="Label9">1759</span></td></tr>
+      <tr><td>CESC : <span id="Label10">1922</span></td><td>MESCOM &nbsp;: <span id="Label11">1411</span></td></tr>
+      <tr><td>PAVAGADA KSPDCL: <span id="lblpvgslr">1597</span></td></tr>
+    </table></body></html>
+    """
+    real_snapshot_html = """
+    <html><body>
+      <span id="Label1">0.000</span>
+      <table>
+        <tr><th colspan="4">STATE DEMAND</th><th colspan="3">CGS</th></tr>
+        <tr><th>STATE GEN</th><th>CGS</th><th>NCEPs</th><th>TOTAL</th><th>SCHEDULE</th><th>ACTUAL</th><th>UI</th></tr>
+        <tr><td>3436</td><td>0</td><td>6697</td><td>16487</td><td>5608</td><td>0</td><td>0</td></tr>
+        <tr><th colspan="4">ESCOM LOADS</th></tr>
+        <tr><th>ESCOM</th><th>SCHEDULE</th><th>ACTUAL</th><th>UI</th></tr>
+        <tr><td>BESCOM</td><td>5005</td><td>7473</td><td>2468</td></tr>
+        <tr><td>MESCOM</td><td>782</td><td>1411</td><td>629</td></tr>
+        <tr><td>CESC</td><td>4066</td><td>1922</td><td>-2143</td></tr>
+        <tr><td>GESCOM</td><td>1808</td><td>1759</td><td>-48</td></tr>
+        <tr><td>HESCOM</td><td>2127</td><td>2616</td><td>488</td></tr>
+        <tr><td>TOTAL</td><td>13788</td><td>15181</td><td>1394</td></tr>
+      </table>
+    </body></html>
+    """
+    home = parse_kptcl_home_html(real_home_html)
+    assert home["state_demand_mw"] == 16487.0
+    assert home["state_generation_mw"] == 3436.0
+    assert home["ncep_renewables_mw"] == 6697.0
+    assert home["pavagada_solar_mw"] == 1597.0
+    assert home["freq_dropout_detected"] is True
+    assert home["escoms"] == {
+        "BESCOM": 7473.0,
+        "HESCOM": 2616.0,
+        "GESCOM": 1759.0,
+        "CESC": 1922.0,
+        "MESCOM": 1411.0,
+    }
+
+    snap = parse_kptcl_snapshot_html(real_snapshot_html)
+    assert snap["state_demand_mw"] == 16487.0
+    assert snap["state_generation_mw"] == 3436.0
+    assert snap["ncep_renewables_mw"] == 6697.0
+    assert snap["freq_dropout_detected"] is True
+    assert "grid_freq_hz" not in snap
+    # Falls back from CGS 0/0 dropout to live ESCOM TOTAL schedule/actual/UI (not bogus 3436!)
+    assert snap["schedule_mw"] == 13788.0
+    assert snap["actual_drawal_mw"] == 15181.0
+    assert snap["ui_deviation_mw"] == 1394.0
+    assert snap["bescom_mw"] == 7473.0
+

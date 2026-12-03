@@ -1481,40 +1481,26 @@ def generate_hybrid_telemetry_tick(
     mode = str(control_state.get("scenario_mode", "normal"))
     fault_ids = set(fault_asset_ids or set())
 
-    # Support both LiveGridFeedBundle (live_grid_feeds.py) and HybridExternalContext (live_feeds.py)
-    is_kptcl_bundle = hasattr(external_context, "kptcl")
-    if is_kptcl_bundle:
-        kptcl = external_context.kptcl
-        bescom_mw = float(kptcl.bescom_mw)
-        karnataka_mw = float(kptcl.state_demand_mw)
-        base_freq_hz = float(kptcl.grid_freq_hz or nominal_frequency_hz)
-        ui_deviation_mw = float(kptcl.ui_deviation_mw)
-        ncep_mw = float(kptcl.ncep_renewables_mw)
-        pavagada_mw = float(kptcl.pavagada_solar_mw)
-        feed_status = str(external_context.overall_status)
-        sldc_source = f"kptcl_sldc_{kptcl.status.lower()}"
-        weather_map = external_context.weather_by_substation or {}
-        default_ambient = float(external_context.avg_ambient_c)
-        default_wind = float(external_context.avg_wind_speed_kmh)
-        default_w_source = (
-            "open-meteo" if external_context.weather_status == "LIVE" else "open-meteo-cached" if external_context.weather_status == "CACHED" else "synthetic_fallback"
-        )
-        base_origin = "LIVE_KPTCL_HYBRID" if feed_status == "LIVE" else "CACHED_LIVE_FALLBACK"
-    else:
-        sldc = external_context.sldc
-        bescom_mw = float(sldc.bescom_mw)
-        karnataka_mw = float(sldc.karnataka_demand_mw)
-        base_freq_hz = float(sldc.grid_freq_hz or nominal_frequency_hz)
-        ui_deviation_mw = 0.0
-        ncep_mw = 0.0
-        pavagada_mw = 0.0
-        feed_status = "LIVE" if external_context.is_live else "CACHED"
-        sldc_source = str(sldc.source)
-        weather_map = external_context.weather_by_substation or {}
-        default_ambient = float(external_context.avg_ambient_c)
-        default_wind = float(external_context.avg_wind_speed_kmh)
-        default_w_source = str(external_context.weather_source)
-        base_origin = "LIVE_HYBRID" if external_context.is_live else "SYNTHETIC_FALLBACK"
+    kptcl = external_context.kptcl
+    bescom_mw = float(kptcl.bescom_mw)
+    karnataka_mw = float(kptcl.state_demand_mw)
+    base_freq_hz = float(kptcl.grid_freq_hz or nominal_frequency_hz)
+    ui_deviation_mw = float(kptcl.ui_deviation_mw)
+    ncep_mw = float(kptcl.ncep_renewables_mw)
+    pavagada_mw = float(kptcl.pavagada_solar_mw)
+    feed_status = str(external_context.overall_status)
+    sldc_source = f"kptcl_sldc_{kptcl.status.lower()}"
+    weather_map = external_context.weather_by_substation or {}
+    default_ambient = float(external_context.avg_ambient_c)
+    default_wind = float(external_context.avg_wind_speed_kmh)
+    default_w_source = (
+        "open-meteo"
+        if external_context.weather_status == "LIVE"
+        else "open-meteo-cached"
+        if external_context.weather_status == "CACHED"
+        else "synthetic_fallback"
+    )
+    base_origin = "LIVE_KPTCL_HYBRID" if feed_status == "LIVE" else "CACHED_LIVE_FALLBACK"
 
     ui_pressure = _clamp(1.0 + (ui_deviation_mw / 4000.0), 0.92, 1.12)
     demand_scale = _clamp((bescom_mw / _BESCOM_NOMINAL_MW) * ui_pressure, 0.55, 1.45)
@@ -1529,12 +1515,13 @@ def generate_hybrid_telemetry_tick(
             ambient_c = round(float(sub_weather.temperature_c), 2)
             wind_kmh = round(float(sub_weather.wind_speed_kmh), 1)
             humidity_pct = round(float(sub_weather.relative_humidity_pct), 1)
-            if hasattr(sub_weather, "source"):
-                ambient_source = str(sub_weather.source)
-            else:
-                ambient_source = (
-                    "open-meteo" if sub_weather.status == "LIVE" else "open-meteo-cached" if sub_weather.status == "CACHED" else "synthetic_fallback"
-                )
+            ambient_source = (
+                "open-meteo"
+                if sub_weather.status == "LIVE"
+                else "open-meteo-cached"
+                if sub_weather.status == "CACHED"
+                else "synthetic_fallback"
+            )
         else:
             ambient_c = round(default_ambient, 2)
             wind_kmh = round(default_wind, 1)
