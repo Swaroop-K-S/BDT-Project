@@ -78,66 +78,54 @@ def render_tab_l1_overview(
     render_kpi_grid(
         [
             {
-                "label": "Monitored Grid Assets",
+                "label": "MONITORED ASSETS",
                 "value": f"{kpis['total_assets']:,}",
-                "sub": f"{n_subs} Substations / {n_zones} Zones",
+                "sub": f"{n_subs} Substations · {n_zones} Zones",
                 "tone": "normal",
                 "bar_pct": 100.0,
             },
             {
-                "label": "Assets in P1 / P2 Risk",
+                "label": "P1 / P2 RISK ASSETS",
                 "value": f"{kpis['critical_high_assets']:,}",
-                "sub": f"{kpis['active_critical']} CRIT / {kpis['active_high']} HIGH",
-                "tone": (
-                    "critical"
-                    if kpis["active_critical"] > 0
-                    else "high"
-                    if kpis["active_high"] > 0
-                    else "normal"
-                ),
+                "sub": f"{kpis['active_critical']} CRIT · {kpis['active_high']} HIGH",
+                "tone": "critical" if kpis["critical_high_assets"] > 0 else "normal",
                 "bar_pct": (100.0 * kpis["critical_high_assets"] / max(1, kpis["total_assets"])),
             },
             {
-                "label": "Open Alarm Queue",
+                "label": "OPEN ALARM QUEUE",
                 "value": f"{kpis['open_incidents']:,}",
                 "sub": (
-                    f"{kpis['escalated_incidents']} T2 / {kpis['verifying_incidents']} Verifying"
+                    f"{kpis['escalated_incidents']} Tier-2 · {kpis['verifying_incidents']} Verifying"
                     if kpis["open_incidents"] > 0
-                    else "Queue Clear (0 Active)"
+                    else "Queue Clear · 0 Active"
                 ),
-                "tone": (
-                    "critical"
-                    if kpis["escalated_incidents"] > 0
-                    else "high"
-                    if kpis["open_incidents"] > 0
-                    else "normal"
-                ),
+                "tone": "critical" if kpis["open_incidents"] > 0 else "normal",
                 "bar_pct": min(100.0, kpis["open_incidents"] * 12.5),
             },
             {
-                "label": "Peak Feeder Util %",
+                "label": "PEAK FEEDER UTIL",
                 "value": f"{peak_load:.1f}%",
-                "sub": "Warn 85% / Rated 100%",
+                "sub": "Warn 85% · Rated 100%",
                 "tone": "critical" if peak_load >= 100.0 else "watch" if peak_load >= 85.0 else "accent",
                 "bar_pct": min(100.0, peak_load),
             },
             {
-                "label": "Max Oil Temp",
+                "label": "MAX OIL TEMP",
                 "value": f"{max_oil:.1f} °C" if max_oil is not None else "n/a",
-                "sub": "Limit 85.0 °C / Watch 72 °C",
+                "sub": "Limit 85.0 °C",
                 "tone": (
                     "critical"
-                    if (max_oil is not None and max_oil >= 95.0)
-                    else "watch"
                     if (max_oil is not None and max_oil >= 85.0)
+                    else "watch"
+                    if (max_oil is not None and max_oil >= 72.0)
                     else "normal"
                 ),
                 "bar_pct": min(100.0, (max_oil / 110.0) * 100.0) if max_oil is not None else 0.0,
             },
             {
-                "label": "Fleet Risk Index",
+                "label": "FLEET RISK INDEX",
                 "value": f"{kpis['mean_risk_score']:.1f}",
-                "sub": f"Peak: {kpis['max_risk_score']:.1f} / 100",
+                "sub": f"Peak {kpis['max_risk_score']:.1f} / 100",
                 "tone": (
                     "critical"
                     if kpis["max_risk_score"] >= 80.0
@@ -161,9 +149,17 @@ def render_tab_l1_overview(
     is_demo_mode = source_mode == "In-Memory Demo"
 
     with st.container(border=True):
-        render_panel_header("FAULT & MITIGATION DISPATCH", "LIVE CONTROL STATE // MONGODB")
-        render_feedback_banner(st.session_state.get("l1_dispatch_feedback"))
-        d_mode, d_sel, d_b1, d_b2, d_b3, d_b4 = st.columns([1.15, 2.05, 1.1, 1.35, 1.35, 1.1])
+        dispatch_fb = st.session_state.get("l1_dispatch_feedback")
+        if dispatch_fb:
+            fb_ts = str(dispatch_fb.get("ts", ""))
+            fb_msg = str(dispatch_fb.get("message", ""))
+            hdr_meta = f"[{fb_ts}] {fb_msg}" if fb_ts else fb_msg
+            hdr_tone = str(dispatch_fb.get("tone", "ok"))
+        else:
+            hdr_meta = "LIVE CONTROL STATE // MONGODB"
+            hdr_tone = ""
+        render_panel_header("FAULT & MITIGATION DISPATCH", hdr_meta, meta_tone=hdr_tone)
+        d_mode, d_sel, d_b1, d_b2, d_b3, d_b4 = st.columns([1.25, 2.0, 1.08, 1.35, 1.35, 1.07])
         mode_cls = (
             "adms-pill-critical"
             if current_mode == "overload_fault"
@@ -176,10 +172,10 @@ def render_tab_l1_overview(
             if current_mode == "overload_fault"
             else "MITIGATION"
             if current_mode == "crew_repair"
-            else "BASELINE"
+            else "NORMAL"
         )
         d_mode.markdown(
-            f'<div style="padding-top:0.2rem;"><span class="adms-pill {mode_cls}">MODE: {mode_lbl}</span></div>',
+            f'<div class="adms-mode-pill {mode_cls}">MODE: {mode_lbl}</div>',
             unsafe_allow_html=True,
         )
         target_feeder = d_sel.selectbox(
@@ -426,7 +422,7 @@ def render_tab_l1_overview(
                     "max_utilization_pct": st.column_config.ProgressColumn(
                         "Peak Load %", min_value=0.0, max_value=150.0, format="%.1f%%"
                     ),
-                    "max_oil_temp_c": st.column_config.NumberColumn("Oil Temp (C)", format="%.1f"),
+                    "max_oil_temp_c": st.column_config.NumberColumn("Oil Temp (°C)", format="%.1f"),
                     "breaker_trips": st.column_config.NumberColumn("Trips", format="%d"),
                 },
             )
@@ -636,7 +632,7 @@ def render_tab_l2_diagnostics(
                         x=thermal_df["timestamp"],
                         y=thermal_df["oil_temp_c"],
                         mode="lines",
-                        name="Top-Oil Temp (C)",
+                        name="Top-Oil Temp (°C)",
                         line=dict(color="#EA580C", width=2.0),
                     )
                 )
@@ -646,7 +642,7 @@ def render_tab_l2_diagnostics(
                             x=thermal_df["timestamp"],
                             y=thermal_df["ambient_temp_c"],
                             mode="lines",
-                            name="Ambient Temp (C)",
+                            name="Ambient Temp (°C)",
                             line=dict(color="#8B949E", width=1.6, dash="dot"),
                         )
                     )
@@ -664,7 +660,7 @@ def render_tab_l2_diagnostics(
                     annotation_text=f"85% Watch ({0.85 * oil_limit:.1f} C)",
                     annotation_position="bottom left",
                 )
-                apply_isa101_chart_layout(fig_oil, yaxis_title="Temperature (C)", height=330, x_range=x_range)
+                apply_isa101_chart_layout(fig_oil, yaxis_title="Temperature (°C)", height=330, x_range=x_range)
                 st.plotly_chart(fig_oil, width="stretch", config=PLOTLY_CONFIG)
 
     st.space("small")

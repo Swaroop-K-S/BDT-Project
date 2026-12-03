@@ -249,7 +249,7 @@ def parse_kptcl_snapshot_html(html_text: str) -> dict[str, Any]:
                             cgs_schedule_mw = round(num, 1)
                         elif "actual" in hdr and 0.0 <= num <= 35000.0:
                             cgs_actual_mw = round(num, 1)
-                        elif hdr == "ui" and -5000.0 <= num <= 5000.0:
+                        elif hdr == "ui" and -2500.0 <= num <= 2500.0:
                             cgs_ui_mw = round(num, 1)
                     continue
 
@@ -283,7 +283,7 @@ def parse_kptcl_snapshot_html(html_text: str) -> dict[str, Any]:
                             escom_total_actual_mw = round(av, 1)
                     if ui_col is not None and ui_col < len(rcells):
                         uv = _extract_number(rcells[ui_col])
-                        if uv is not None and -5000.0 <= uv <= 5000.0:
+                        if uv is not None and -2500.0 <= uv <= 2500.0:
                             escom_total_ui_mw = round(uv, 1)
                     break
                 else:
@@ -327,17 +327,17 @@ def parse_kptcl_snapshot_html(html_text: str) -> dict[str, Any]:
         elif ("actual" in low and "drawal" in low) or low == "actual":
             if 0.0 <= val <= 35000.0:
                 data.setdefault("actual_drawal_mw", round(val, 1))
-        elif "cgs" in low and -5000.0 <= val <= 20000.0:
-            data.setdefault("cgs_mw", round(val, 1))
-        elif ("ncep" in low or "renewable" in low) and 0.0 <= val <= 20000.0:
-            data.setdefault("ncep_renewables_mw", round(val, 1))
         elif (
             "unscheduled" in low
             or re.search(r"\bui\b", low) is not None
             or "overdrawal" in low
             or "deviation" in low
-        ) and -5000.0 <= val <= 5000.0:
+        ) and -2500.0 <= val <= 2500.0:
             data.setdefault("ui_deviation_mw", round(val, 1))
+        elif "cgs" in low and -5000.0 <= val <= 20000.0:
+            data.setdefault("cgs_mw", round(val, 1))
+        elif ("ncep" in low or "renewable" in low) and 0.0 <= val <= 20000.0:
+            data.setdefault("ncep_renewables_mw", round(val, 1))
         elif "bescom" in low and 50.0 <= val <= 15000.0:
             data.setdefault("bescom_mw", round(val, 1))
         elif ("state demand" in low or "total demand" in low) and 1500.0 <= val <= 35000.0:
@@ -379,7 +379,12 @@ def parse_kptcl_snapshot_html(html_text: str) -> dict[str, Any]:
         ("schedule_mw", r"Schedule(?:\s+Drawal)?\s*[:\-]\s*([\d,]+(?:\.\d+)?)", 0.0, 35000.0),
         ("actual_drawal_mw", r"Actual(?:\s+Drawal)?\s*[:\-]\s*([\d,]+(?:\.\d+)?)", 0.0, 35000.0),
         ("cgs_mw", r"\bCGS\b(?:\s+Drawal)?\s*[:\-]\s*(-?[\d,]+(?:\.\d+)?)", -5000.0, 20000.0),
-        ("ui_deviation_mw", r"(?:Unscheduled\s+Interchange|\bUI\b(?:\s+Deviation)?)\s*[:\-]\s*(-?[\d,]+(?:\.\d+)?)", -5000.0, 5000.0),
+        (
+            "ui_deviation_mw",
+            r"(?:Unscheduled\s+Interchange|Overdrawal|\bUI\b(?:\s*(?:/\s*)?(?:Deviation|Overdrawal))?)\s*[:\-]\s*(-?[\d,]+(?:\.\d+)?)",
+            -2500.0,
+            2500.0,
+        ),
     ):
         if key not in data:
             m = re.search(pattern, flat, flags=re.IGNORECASE)
@@ -388,8 +393,15 @@ def parse_kptcl_snapshot_html(html_text: str) -> dict[str, Any]:
                 if lo <= val <= hi:
                     data[key] = round(val, 1)
 
-    if "ui_deviation_mw" not in data and "actual_drawal_mw" in data and "schedule_mw" in data:
-        data["ui_deviation_mw"] = round(data["actual_drawal_mw"] - data["schedule_mw"], 1)
+    if (
+        "ui_deviation_mw" not in data
+        and "actual_drawal_mw" in data
+        and "schedule_mw" in data
+        and data["actual_drawal_mw"] > 0.0
+    ):
+        computed_ui = round(data["actual_drawal_mw"] - data["schedule_mw"], 1)
+        if -2500.0 <= computed_ui <= 2500.0:
+            data["ui_deviation_mw"] = computed_ui
 
     return data
 

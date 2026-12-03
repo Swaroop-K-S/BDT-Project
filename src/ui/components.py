@@ -88,18 +88,31 @@ def render_external_telemetry_strip(provenance: dict[str, Any]) -> None:
     """Render compact zero-emoji LIVE EXTERNAL TELEMETRY // KPTCL SLDC + OPEN-METEO bar."""
     import streamlit as st
 
-    sd_txt = f"{provenance['state_demand_mw']:,.0f}" if provenance.get("state_demand_mw") is not None else "N/A"
-    bescom_txt = f"{provenance['bescom_mw']:,.0f}" if provenance.get("bescom_mw") is not None else "N/A"
+    def _fmt_val_unit(val_str: str | None, unit: str) -> str:
+        if val_str is None:
+            return "N/A"
+        return f'{html.escape(val_str)}<span class="adms-ext-unit">{html.escape(unit)}</span>'
+
+    sd_html = _fmt_val_unit(
+        f"{provenance['state_demand_mw']:,.0f}" if provenance.get("state_demand_mw") is not None else None,
+        "MW",
+    )
+    bescom_html = _fmt_val_unit(
+        f"{provenance['bescom_mw']:,.0f}" if provenance.get("bescom_mw") is not None else None,
+        "MW",
+    )
     freq_val = provenance.get("grid_freq_hz")
-    freq_txt = f"{freq_val:.2f}" if freq_val is not None else "50.00"
-    ncep_txt = (
-        f"{provenance['ncep_renewables_mw']:,.0f}"
-        if provenance.get("ncep_renewables_mw") is not None
-        else "N/A"
+    freq_html = _fmt_val_unit(f"{freq_val:.2f}" if freq_val is not None else "50.00", "Hz")
+    ncep_html = _fmt_val_unit(
+        f"{provenance['ncep_renewables_mw']:,.0f}" if provenance.get("ncep_renewables_mw") is not None else None,
+        "MW",
     )
     ui_val = provenance.get("ui_deviation_mw")
-    ui_txt = f"{ui_val:+,.1f}" if ui_val is not None else "0.0"
-    amb_txt = f"{provenance['avg_ambient_c']:.1f}" if provenance.get("avg_ambient_c") is not None else "N/A"
+    ui_html = _fmt_val_unit(f"{ui_val:+,.1f}" if ui_val is not None else "0.0", "MW")
+    amb_html = _fmt_val_unit(
+        f"{provenance['avg_ambient_c']:.1f}" if provenance.get("avg_ambient_c") is not None else None,
+        "°C",
+    )
     status_txt = str(provenance.get("feed_status", "CACHED")).upper()
     status_cls = "adms-ext-val-live" if status_txt == "LIVE" else "adms-ext-val-cached"
     ui_cls = "adms-ext-val-warn" if (ui_val is not None and abs(ui_val) >= 250.0) else ""
@@ -115,28 +128,28 @@ def render_external_telemetry_strip(provenance: dict[str, Any]) -> None:
             </div>
             <div class="adms-ext-grid">
                 <div class="adms-ext-cell">
-                    <div class="adms-ext-lbl">STATE DEMAND (MW)</div>
-                    <div class="adms-ext-val">{html.escape(sd_txt)}</div>
+                    <div class="adms-ext-lbl">STATE DEMAND</div>
+                    <div class="adms-ext-val">{sd_html}</div>
                 </div>
                 <div class="adms-ext-cell">
-                    <div class="adms-ext-lbl">BESCOM LOAD (MW)</div>
-                    <div class="adms-ext-val">{html.escape(bescom_txt)}</div>
+                    <div class="adms-ext-lbl">BESCOM LOAD</div>
+                    <div class="adms-ext-val">{bescom_html}</div>
                 </div>
                 <div class="adms-ext-cell">
-                    <div class="adms-ext-lbl">GRID FREQ (Hz)</div>
-                    <div class="adms-ext-val {freq_cls}">{html.escape(freq_txt)}</div>
+                    <div class="adms-ext-lbl">GRID FREQ</div>
+                    <div class="adms-ext-val {freq_cls}">{freq_html}</div>
                 </div>
                 <div class="adms-ext-cell">
-                    <div class="adms-ext-lbl">RENEWABLES (MW)</div>
-                    <div class="adms-ext-val">{html.escape(ncep_txt)}</div>
+                    <div class="adms-ext-lbl">RENEWABLES</div>
+                    <div class="adms-ext-val">{ncep_html}</div>
                 </div>
                 <div class="adms-ext-cell">
-                    <div class="adms-ext-lbl">UI DEVIATION (MW)</div>
-                    <div class="adms-ext-val {ui_cls}">{html.escape(ui_txt)}</div>
+                    <div class="adms-ext-lbl">UI DEVIATION</div>
+                    <div class="adms-ext-val {ui_cls}">{ui_html}</div>
                 </div>
                 <div class="adms-ext-cell">
-                    <div class="adms-ext-lbl">AMBIENT (°C)</div>
-                    <div class="adms-ext-val">{html.escape(amb_txt)}</div>
+                    <div class="adms-ext-lbl">AMBIENT TEMP</div>
+                    <div class="adms-ext-val">{amb_html}</div>
                 </div>
                 <div class="adms-ext-cell">
                     <div class="adms-ext-lbl">FEED STATUS</div>
@@ -149,11 +162,16 @@ def render_external_telemetry_strip(provenance: dict[str, Any]) -> None:
     )
 
 
-def render_panel_header(title: str, meta: str = "") -> None:
-    """Render a consistent left-aligned panel title bar with right-aligned unit/window metadata."""
+def render_panel_header(title: str, meta: str = "", *, meta_tone: str = "") -> None:
+    """Render a consistent left-aligned panel title bar with right-aligned unit/window/status metadata."""
     import streamlit as st
 
-    meta_html = f'<span class="adms-panel-meta">{html.escape(meta)}</span>' if meta else ""
+    tone_cls = f" adms-panel-meta-{meta_tone}" if meta_tone in {"critical", "watch", "ok"} else ""
+    meta_html = (
+        f'<span class="adms-panel-meta{tone_cls}" title="{html.escape(meta)}">{html.escape(meta)}</span>'
+        if meta
+        else ""
+    )
     st.markdown(
         f'<div class="adms-panel-hdr"><span class="adms-panel-title">{html.escape(title)}</span>{meta_html}</div>',
         unsafe_allow_html=True,
@@ -240,7 +258,7 @@ def render_equipment_faceplate(asset_info: Any) -> None:
             </div>
             <div class="adms-fp-cell">
                 <div class="adms-fp-lbl">Max Oil Temp Limit</div>
-                <div class="adms-fp-val">{asset_info['max_oil_temp_limit_c']:.1f} C</div>
+                <div class="adms-fp-val">{asset_info['max_oil_temp_limit_c']:.1f} °C</div>
             </div>
             <div class="adms-fp-cell" style="border-color:{lvl_color};">
                 <div class="adms-fp-lbl">Current Priority &amp; Risk</div>

@@ -53,15 +53,31 @@ ISA101_SCADA_CSS = """
     [data-testid="stMainBlockContainer"],
     .block-container {
         max-width: 100% !important;
-        padding: 2.75rem 1.75rem 2rem 1.75rem !important;
+        width: 100% !important;
+        padding: 2.25rem 1.5rem 1.5rem 1.5rem !important;
         margin-top: 0 !important;
     }
 
     section[data-testid="stSidebar"] {
-        min-width: 260px !important;
-        max-width: 290px !important;
         background-color: #11161F;
         border-right: 1px solid #222B36;
+    }
+
+    section[data-testid="stSidebar"][aria-expanded="true"] {
+        min-width: 260px !important;
+        max-width: 280px !important;
+    }
+
+    section[data-testid="stSidebar"][aria-expanded="false"] {
+        min-width: 0 !important;
+        width: 0 !important;
+        max-width: 0 !important;
+        overflow: hidden !important;
+        border-right: none !important;
+    }
+
+    [data-testid="stSidebarHeader"] {
+        height: 2rem !important;
     }
 
     [data-testid="stSidebarContent"],
@@ -138,6 +154,7 @@ ISA101_SCADA_CSS = """
         background-color: #171E29 !important;
         border-color: #222B36 !important;
         border-radius: 6px !important;
+        min-height: 38px !important;
     }
 
     [data-baseweb="select"] > div:hover,
@@ -188,11 +205,13 @@ ISA101_SCADA_CSS = """
         font-size: 0.81rem;
         font-weight: 600;
         white-space: nowrap !important;
+        height: 38px !important;
+        min-height: 38px !important;
         border-radius: 6px !important;
         border: 1px solid #26303D !important;
         background-color: #171E29 !important;
         color: #E6EDF3 !important;
-        padding: 0.44rem 0.7rem !important;
+        padding: 0 0.75rem !important;
         transition: border-color 0.15s ease, background-color 0.15s ease;
     }
 
@@ -235,9 +254,9 @@ ISA101_SCADA_CSS = """
         display: flex;
         justify-content: space-between;
         align-items: center;
-        flex-wrap: wrap;
+        flex-wrap: nowrap;
         gap: 1rem;
-        padding: 1rem 1.25rem;
+        padding: 0.75rem 1.15rem;
         width: 100%;
         box-sizing: border-box;
         background-color: #11161F;
@@ -247,48 +266,84 @@ ISA101_SCADA_CSS = """
         margin: 0;
     }
 
+    @media (max-width: 1180px) {
+        .adms-header {
+            flex-wrap: wrap;
+        }
+    }
+
     .adms-header-critical { border-left-color: #DC2626; }
     .adms-header-elevated { border-left-color: #CA8A04; }
     .adms-header-normal   { border-left-color: #475569; }
 
     .adms-header-left {
+        flex: 1 1 360px;
         display: flex;
         flex-direction: column;
-        gap: 0.22rem;
+        gap: 0.2rem;
         min-width: 0;
     }
 
     .adms-title {
         font-family: 'IBM Plex Mono', monospace;
-        font-size: 1.25rem;
+        font-size: 1.15rem;
         font-weight: 600;
-        letter-spacing: 0.06em;
+        letter-spacing: 0.05em;
         line-height: 1.2;
         color: #F1F5F9;
         margin: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
     }
 
     .adms-subtitle {
-        font-size: 0.82rem;
-        line-height: 1.3;
+        font-size: 0.78rem;
+        line-height: 1.25;
         color: #8B949E;
         margin: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
     }
 
     .adms-status-group {
         display: flex;
         align-items: center;
+        justify-content: flex-end;
         gap: 0.5rem;
-        flex-wrap: wrap;
+        flex-shrink: 0;
+        flex-wrap: nowrap;
     }
 
     .adms-pill {
         display: inline-flex;
         align-items: center;
+        white-space: nowrap;
         padding: 0.3rem 0.68rem;
         border-radius: 6px;
         font-family: 'IBM Plex Mono', monospace;
         font-size: 0.74rem;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        border: 1px solid #222B36;
+        background-color: #171E29;
+        color: #C9D1D9;
+        font-variant-numeric: tabular-nums;
+    }
+
+    .adms-mode-pill {
+        white-space: nowrap;
+        height: 38px;
+        width: 100%;
+        box-sizing: border-box;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 0 0.75rem;
+        border-radius: 6px;
+        font-family: 'IBM Plex Mono', monospace;
+        font-size: 0.72rem;
         font-weight: 600;
         letter-spacing: 0.04em;
         border: 1px solid #222B36;
@@ -324,7 +379,7 @@ ISA101_SCADA_CSS = """
     }
 
     .adms-kpi-card:hover { border-color: #334155; }
-    .adms-kpi-card-critical { border-top-color: #DC2626; }
+    .adms-kpi-card-critical { border-top: 2px solid #DC2626; background-color: rgba(220, 38, 38, 0.05); }
     .adms-kpi-card-high     { border-top-color: #EA580C; }
     .adms-kpi-card-watch    { border-top-color: #CA8A04; }
     .adms-kpi-card-accent   { border-top-color: #38BDF8; }
@@ -338,6 +393,7 @@ ISA101_SCADA_CSS = """
         letter-spacing: 0.06em;
         color: #8B949E;
         line-height: 1.25;
+        white-space: nowrap;
     }
 
     .adms-kpi-value {
@@ -394,7 +450,14 @@ ISA101_SCADA_CSS = """
         color: #8B949E;
         letter-spacing: 0.03em;
         white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 72%;
     }
+
+    .adms-panel-meta-critical { color: #FCA5A5; }
+    .adms-panel-meta-watch    { color: #FDE047; }
+    .adms-panel-meta-ok       { color: #BAE6FD; }
 
     .adms-section-hdr {
         font-family: 'IBM Plex Mono', monospace;
@@ -500,7 +563,7 @@ ISA101_SCADA_CSS = """
 
     .adms-ext-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
         gap: 0.55rem;
     }
 
@@ -508,7 +571,9 @@ ISA101_SCADA_CSS = """
         background-color: #171E29;
         border: 1px solid #222B36;
         border-radius: 6px;
-        padding: 0.45rem 0.65rem;
+        padding: 0.6rem 0.75rem;
+        min-height: 68px;
+        box-sizing: border-box;
         display: flex;
         flex-direction: column;
         justify-content: space-between;
@@ -521,15 +586,25 @@ ISA101_SCADA_CSS = """
         text-transform: uppercase;
         letter-spacing: 0.06em;
         color: #8B949E;
-        margin-bottom: 0.16rem;
+        white-space: nowrap;
     }
 
     .adms-ext-val {
         font-family: 'IBM Plex Mono', monospace;
-        font-size: 0.96rem;
+        font-size: 0.98rem;
         font-weight: 600;
         color: #F1F5F9;
         font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+        line-height: 1.15;
+    }
+
+    .adms-ext-unit {
+        font-family: 'IBM Plex Mono', monospace;
+        font-size: 0.78rem;
+        font-weight: 500;
+        color: #8B949E;
+        margin-left: 0.22rem;
     }
 
     .adms-ext-val-live   { color: #38BDF8; }

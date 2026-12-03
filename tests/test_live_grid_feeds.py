@@ -528,3 +528,52 @@ def test_kptcl_live_dom_ncep_renewables_pavagada_escoms_and_columnar_ui() -> Non
     assert snap["ui_deviation_mw"] == 1394.0
     assert snap["bescom_mw"] == 7473.0
 
+
+def test_kptcl_snapshot_never_confuses_cgs_with_ui_deviation() -> None:
+    """Guard against matching ~3,000-4,000 MW CGS drawal as UI deviation."""
+    # Case 1: Live columnar Snapshot with active CGS drawal (3,640 MW) and modest UI (-142.5 MW)
+    live_cgs_html = """
+    <html><body>
+      <table>
+        <tr><th colspan="4">STATE DEMAND</th><th colspan="3">CGS</th></tr>
+        <tr><th>STATE GEN</th><th>CGS</th><th>NCEPs</th><th>TOTAL</th><th>SCHEDULE</th><th>ACTUAL</th><th>UI</th></tr>
+        <tr><td>3480</td><td>3640</td><td>5120</td><td>14250</td><td>3782.5</td><td>3640.0</td><td>-142.5</td></tr>
+      </table>
+    </body></html>
+    """
+    parsed = parse_kptcl_snapshot_html(live_cgs_html)
+    assert parsed["cgs_mw"] == 3640.0
+    assert parsed["schedule_mw"] == 3782.5
+    assert parsed["actual_drawal_mw"] == 3640.0
+    assert parsed["ui_deviation_mw"] == -142.5
+    assert abs(parsed["ui_deviation_mw"]) < 500.0
+
+    # Case 2: Key-value table with CGS=3,850 MW, Overdrawal/UI=+195.0 MW, and CGS UI label variant
+    kv_html = """
+    <html><body>
+      <table>
+        <tr><td>Grid Frequency</td><td>49.98 Hz</td></tr>
+        <tr><td>CGS Drawal</td><td>3,850.0 MW</td></tr>
+        <tr><td>CGS UI / Overdrawal</td><td>+195.0 MW</td></tr>
+      </table>
+    </body></html>
+    """
+    kv_parsed = parse_kptcl_snapshot_html(kv_html)
+    assert kv_parsed["cgs_mw"] == 3850.0
+    assert kv_parsed["ui_deviation_mw"] == 195.0
+    assert kv_parsed["ui_deviation_mw"] != kv_parsed["cgs_mw"]
+
+    # Case 3: Out-of-range bogus UI value (e.g. accidental 3,600 MW CGS value in UI slot) is rejected
+    bogus_ui_html = """
+    <html><body>
+      <table>
+        <tr><td>CGS</td><td>3600.0 MW</td></tr>
+        <tr><td>UI</td><td>3600.0 MW</td></tr>
+      </table>
+    </body></html>
+    """
+    bogus_parsed = parse_kptcl_snapshot_html(bogus_ui_html)
+    assert bogus_parsed["cgs_mw"] == 3600.0
+    assert "ui_deviation_mw" not in bogus_parsed
+
+
