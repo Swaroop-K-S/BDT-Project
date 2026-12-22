@@ -480,3 +480,39 @@ def test_scada_ui_bugfixes_connectivity_kpis_lookback_reset_and_stats(
     assert dashboard.load_benchmark_report_markdown() is not None
     bench_json = dashboard.load_benchmark_report_json()
     assert bench_json is not None and len(bench_json["index_benchmarks"]["comparisons"]) >= 4
+
+
+def test_streamlit_cloud_secrets_sync_and_cached_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from src.ui import dashboard
+
+    monkeypatch.delenv("GRID_UI_DEMO_ONLY", raising=False)
+    fake_st = SimpleNamespace(
+        secrets={"GRID_UI_DEMO_ONLY": True, "NESTED": {"ignored": 1}},
+        session_state={},
+    )
+    dashboard._sync_streamlit_secrets_to_env(fake_st)
+    assert dashboard.os.environ.get("GRID_UI_DEMO_ONLY") == "True"
+    assert "NESTED" not in dashboard.os.environ
+
+    calls = 0
+
+    def _fake_check(cfg: GridSettings) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        assert cfg.mongodb_timeout_ms <= 1000
+        raise RuntimeError("localhost unavailable")
+
+    monkeypatch.setattr(dashboard, "check_connection", _fake_check)
+    cfg = GridSettings()
+    r1, e1 = dashboard._probe_mongodb_cached(fake_st, cfg, force_demo=False)
+    r2, e2 = dashboard._probe_mongodb_cached(fake_st, cfg, force_demo=False)
+    assert r1 is False and "localhost unavailable" in e1
+    assert (r2, e2) == (r1, e1)
+    assert calls == 1
+
+    # force_demo bypasses probing completely
+    assert dashboard._probe_mongodb_cached(fake_st, cfg, force_demo=True) == (False, "")
+    assert calls == 1
+

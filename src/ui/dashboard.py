@@ -119,6 +119,66 @@ def _filter_frames(
     return filtered_risk, filtered_incidents
 
 
+def _sync_streamlit_secrets_to_env(st_module: Any) -> None:
+    """Mirror top-level scalar Streamlit Cloud secrets into os.environ without overriding existing env vars."""
+    try:
+        secrets = st_module.secrets
+        for key, value in secrets.items():
+            if isinstance(key, str) and isinstance(value, (str, int, float, bool)):
+                os.environ.setdefault(key, str(value))
+    except Exception:
+        # No secrets.toml configured (normal in local dev and CI)
+        return
+
+
+def _probe_mongodb_cached(
+    st_module: Any,
+    settings: GridSettings,
+    *,
+    force_demo: bool,
+    ttl_seconds: float = 30.0,
+) -> tuple[bool, str]:
+    """Check MongoDB reachability with session caching and a fast localhost probe timeout."""
+    if force_demo:
+        return False, ""
+
+    now_ts = datetime.now(timezone.utc).timestamp()
+    cache_key = (
+        is_mongodb_uri_configured(settings),
+        settings.mongodb_host,
+        settings.mongodb_port,
+        settings.mongodb_db,
+    )
+    cached = st_module.session_state.get("_mongo_probe_cache")
+    if (
+        isinstance(cached, dict)
+        and cached.get("key") == cache_key
+        and (now_ts - float(cached.get("ts", 0.0))) < ttl_seconds
+    ):
+        return bool(cached["reachable"]), str(cached["error"])
+
+    probe_settings = (
+        settings
+        if is_mongodb_uri_configured(settings)
+        else settings.model_copy(update={"mongodb_timeout_ms": min(settings.mongodb_timeout_ms, 1000)})
+    )
+    live_reachable = False
+    live_error = ""
+    try:
+        check_connection(probe_settings)
+        live_reachable = True
+    except Exception as exc:
+        live_error = str(exc)
+
+    st_module.session_state["_mongo_probe_cache"] = {
+        "key": cache_key,
+        "ts": now_ts,
+        "reachable": live_reachable,
+        "error": live_error,
+    }
+    return live_reachable, live_error
+
+
 def render_streamlit_app() -> None:
     """Orchestrate sidebar controls and fragment-refreshed ISA-101 4-level ADMS body."""
     import streamlit as st
@@ -130,16 +190,10 @@ def render_streamlit_app() -> None:
     )
     st.markdown(ISA101_SCADA_CSS, unsafe_allow_html=True)
 
+    _sync_streamlit_secrets_to_env(st)
     settings = GridSettings()
     force_demo = os.environ.get("GRID_UI_DEMO_ONLY", "").strip().lower() in {"1", "true", "yes"}
-    live_reachable = False
-    live_error = ""
-    if not force_demo:
-        try:
-            check_connection(settings)
-            live_reachable = True
-        except Exception as exc:
-            live_error = str(exc)
+    live_reachable, live_error = _probe_mongodb_cached(st, settings, force_demo=force_demo)
 
     # Sidebar — Brand Lockup & Session Settings
     with st.sidebar:
