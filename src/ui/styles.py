@@ -607,9 +607,95 @@ ISA101_SCADA_CSS = """
         margin-left: 0.22rem;
     }
 
-    .adms-ext-val-live   { color: #38BDF8; }
+    .adms-ext-val-live   { color: #10B981; }
     .adms-ext-val-cached { color: #CA8A04; }
     .adms-ext-val-warn   { color: #EA580C; }
+
+    .adms-ext-sub {
+        font-family: 'IBM Plex Mono', monospace;
+        font-size: 0.65rem;
+        color: #8B949E;
+        margin-top: 0.18rem;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    @keyframes adms-pulse {
+        0%   { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.55); }
+        70%  { box-shadow: 0 0 0 6px rgba(16, 185, 129, 0); }
+        100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+    }
+
+    .adms-live-beacon {
+        display: inline-block;
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background-color: #10B981;
+        margin-right: 0.4rem;
+        vertical-align: middle;
+        animation: adms-pulse 2.2s infinite;
+    }
+
+    .adms-cached-beacon {
+        display: inline-block;
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background-color: #CA8A04;
+        margin-right: 0.4rem;
+        vertical-align: middle;
+    }
+
+    .adms-ext-bar-live {
+        border-left: 3px solid #10B981;
+        background: linear-gradient(90deg, rgba(16, 185, 129, 0.05) 0%, #11161F 38%);
+    }
+
+    .adms-ext-bar-cached {
+        border-left: 3px solid #CA8A04;
+    }
+
+    .adms-lineage-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.65rem;
+        padding: 0.55rem 0.85rem;
+        background-color: #171E29;
+        border: 1px solid #222B36;
+        border-left: 3px solid #38BDF8;
+        border-radius: 6px;
+        margin-top: 0.6rem;
+        font-family: 'IBM Plex Mono', monospace;
+        font-size: 0.74rem;
+        color: #C9D1D9;
+    }
+
+    .adms-lineage-path {
+        color: #E6EDF3;
+        font-weight: 600;
+    }
+
+    .adms-lineage-wx {
+        color: #7DD3FC;
+    }
+
+    .st-key-btn_sync_live_feeds button,
+    .st-key-btn_sidebar_sync_live button {
+        border: 1px solid rgba(16, 185, 129, 0.65) !important;
+        background-color: rgba(16, 185, 129, 0.12) !important;
+        color: #A7F3D0 !important;
+    }
+
+    .st-key-btn_sync_live_feeds button:hover:not(:disabled),
+    .st-key-btn_sidebar_sync_live button:hover:not(:disabled) {
+        border-color: #10B981 !important;
+        background-color: rgba(16, 185, 129, 0.24) !important;
+        color: #ECFDF5 !important;
+    }
 </style>
 """
 

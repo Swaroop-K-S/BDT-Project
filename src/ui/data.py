@@ -30,6 +30,11 @@ from src.db.connection import (
     get_telemetry_collection,
     get_topology_collection,
 )
+from src.ingest.live_grid_feeds import collect_live_grid_feeds
+from src.ingest.osm_topology import (
+    build_osm_hierarchical_topology,
+    fetch_osm_bengaluru_substations,
+)
 from src.ingest.simulator import (
     FaultProfile,
     generate_telemetry_readings,
@@ -94,13 +99,90 @@ def get_cold_start_status(db: Any, settings: GridSettings) -> dict[str, Any]:
     }
 
 
+def _build_ui_topology(
+    *,
+    use_real_osm: bool,
+    seed: int,
+    as_of: datetime,
+    max_substations: int = 6,
+) -> list[Any]:
+    """Build real OSM Bengaluru KPTCL/BESCOM topology (falling back to synthetic model safely)."""
+    if use_real_osm:
+        try:
+            subs, topo_src = fetch_osm_bengaluru_substations(offline_only=True)
+            if subs:
+                return build_osm_hierarchical_topology(
+                    subs,
+                    max_substations=max_substations,
+                    feeders_33kv_per_sub=1,
+                    feeders_11kv_per_33kv=2,
+                    transformers_per_11kv=3,
+                    seed=seed,
+                    as_of=as_of,
+                    topology_source=topo_src,
+                )
+        except Exception as exc:
+            logger.warning("Real OSM topology unavailable; using synthetic Bengaluru model", extra={"reason": str(exc)})
+    return generate_hierarchical_topology(seed=seed, as_of=as_of)
+
+
+def _overlay_live_feeds_on_readings(
+    readings: list[Any],
+    bundle: Any,
+    *,
+    nominal_frequency_hz: float,
+) -> list[Any]:
+    """Anchor TelemetryReading frequency and top-oil temperature to live KPTCL SLDC + Open-Meteo feeds."""
+    if bundle is None or not readings:
+        return readings
+    kptcl = bundle.kptcl
+    weather_map = bundle.weather_by_substation or {}
+    live_freq = float(kptcl.grid_freq_hz or nominal_frequency_hz)
+    freq_offset = live_freq - nominal_frequency_hz
+    default_amb = float(bundle.avg_ambient_c)
+    nominal_amb = 31.0
+
+    enriched: list[Any] = []
+    for doc in readings:
+        if isinstance(doc, dict):
+            item = dict(doc)
+            meta = item.get("metadata") or {}
+            sid = str(meta.get("substation_id", ""))
+            w = weather_map.get(sid)
+            amb = float(w.temperature_c) if w is not None else default_amb
+            old_amb = float(item.get("ambient_temp_c") or nominal_amb)
+            item["ambient_temp_c"] = round(amb, 2)
+            if item.get("oil_temp_c") is not None:
+                item["oil_temp_c"] = round(float(item["oil_temp_c"]) + (amb - old_amb) * 0.65, 2)
+            if item.get("frequency_hz") is not None:
+                item["frequency_hz"] = round(float(item["frequency_hz"]) + freq_offset, 4)
+            enriched.append(item)
+        else:
+            # TelemetryReading Pydantic model (extra="forbid")
+            sid = str(doc.metadata.substation_id)
+            w = weather_map.get(sid)
+            amb = float(w.temperature_c) if w is not None else default_amb
+            new_oil = round(max(-40.0, min(220.0, float(doc.oil_temp_c) + (amb - nominal_amb) * 0.65)), 2)
+            new_freq = round(max(45.0, min(65.0, float(doc.frequency_hz) + freq_offset)), 4)
+            enriched.append(doc.model_copy(update={"oil_temp_c": new_oil, "frequency_hz": new_freq}))
+    return enriched
+
+
 def build_demo_database(
     fault_profile: FaultProfile = "mixed_stress",
     duration_minutes: int = 30,
     seed: int = 42,
     settings: GridSettings | None = None,
+    *,
+    use_real_osm: bool = False,
+    use_live_feeds: bool = False,
 ) -> tuple[Any, dict[str, Any]]:
-    """Spin up an in-memory mongomock database populated with a full risk pipeline run."""
+    """Spin up an in-memory mongomock database populated with a full risk pipeline run.
+
+    When ``use_real_osm=True``, anchors topology to real Bengaluru KPTCL/BESCOM OSM substations.
+    When ``use_live_feeds=True``, polls live KPTCL SLDC and Open-Meteo Bengaluru weather and
+    grounds telemetry/provenance in those live external feeds (falling back cleanly if offline).
+    """
     import mongomock
 
     cfg = settings or GridSettings()
@@ -109,9 +191,22 @@ def build_demo_database(
     initialize_collections(db, cfg)
 
     end_time = datetime.now(timezone.utc).replace(second=0, microsecond=0)
-    assets = generate_hierarchical_topology(seed=seed, as_of=end_time)
+    assets = _build_ui_topology(use_real_osm=use_real_osm, seed=seed, as_of=end_time)
     seed_topology(db, assets, cfg)
     seed_oncall_contacts(db, generate_oncall_contacts(assets, cfg, as_of=end_time), cfg)
+
+    live_bundle = None
+    if use_live_feeds:
+        try:
+            live_bundle = collect_live_grid_feeds(
+                db,
+                assets,
+                settings=cfg,
+                now=end_time,
+                offline_only=False,
+            )
+        except Exception as exc:
+            logger.warning("Live external feed fetch failed during demo bootstrap", extra={"reason": str(exc)})
 
     readings = generate_telemetry_readings(
         assets=assets,
@@ -122,6 +217,13 @@ def build_demo_database(
         nominal_frequency_hz=cfg.nominal_frequency_hz,
         seed=seed,
     )
+    if live_bundle is not None:
+        readings = _overlay_live_feeds_on_readings(
+            readings,
+            live_bundle,
+            nominal_frequency_hz=cfg.nominal_frequency_hz,
+        )
+
     ingest_telemetry_batches(db, readings, batch_size=500, settings=cfg)
     risk_summary = run_risk_pipeline(
         db=db,
@@ -134,6 +236,7 @@ def build_demo_database(
     return db, {
         "aggregation": risk_summary,
         "incidents": risk_summary.get("incidents", {}),
+        "live_feed_status": live_bundle.overall_status if live_bundle is not None else "OFFLINE",
     }
 
 
@@ -145,6 +248,8 @@ def reset_demo_state(
     duration_minutes: int = 30,
     seed: int = 42,
     updated_by: str = "control-room",
+    use_real_osm: bool = False,
+    use_live_feeds: bool = False,
 ) -> dict[str, Any]:
     """Clear stale incidents & snapshots, refresh Bengaluru topology, and run a clean baseline."""
     initialize_collections(db, settings)
@@ -152,7 +257,8 @@ def reset_demo_state(
     snap_deleted = get_risk_snapshots_collection(db, settings).delete_many({}).deleted_count
 
     now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
-    assets = generate_hierarchical_topology(seed=seed, as_of=now)
+    assets = _build_ui_topology(use_real_osm=use_real_osm, seed=seed, as_of=now)
+    get_topology_collection(db, settings).delete_many({})
     seed_topology(db, assets, settings)
     seed_oncall_contacts(db, generate_oncall_contacts(assets, settings, as_of=now), settings)
     set_control_state(
@@ -163,6 +269,13 @@ def reset_demo_state(
         settings=settings,
     )
 
+    live_bundle = None
+    if use_live_feeds:
+        try:
+            live_bundle = collect_live_grid_feeds(db, assets, settings=settings, now=now, offline_only=False)
+        except Exception as exc:
+            logger.warning("Live external feed fetch failed during reset", extra={"reason": str(exc)})
+
     readings = generate_telemetry_readings(
         assets=assets,
         duration_minutes=duration_minutes,
@@ -172,6 +285,12 @@ def reset_demo_state(
         nominal_frequency_hz=settings.nominal_frequency_hz,
         seed=seed,
     )
+    if live_bundle is not None:
+        readings = _overlay_live_feeds_on_readings(
+            readings,
+            live_bundle,
+            nominal_frequency_hz=settings.nominal_frequency_hz,
+        )
     ingest_res = ingest_telemetry_batches(db, readings, batch_size=1000, settings=settings)
     risk_res = run_risk_pipeline(
         db=db,
@@ -188,7 +307,47 @@ def reset_demo_state(
         "assets_refreshed": len(assets),
         "telemetry_inserted": int(ingest_res.get("inserted_docs", 0)),
         "risk_level_counts": risk_res.get("risk_level_counts", {}),
+        "live_feed_status": live_bundle.overall_status if live_bundle is not None else "OFFLINE",
     }
+
+
+def sync_live_grid_feeds_now(
+    db: Any,
+    settings: GridSettings,
+    *,
+    offline_only: bool = False,
+) -> dict[str, Any]:
+    """Poll fresh KPTCL SLDC + Open-Meteo Bengaluru feeds and execute one live hybrid risk cycle."""
+    try:
+        assets = ensure_realtime_bootstrap(db, settings)
+        cycle = run_realtime_cycle(
+            db,
+            assets,
+            settings=settings,
+            window_minutes=1,
+            mode="live_hybrid",
+            offline_only=offline_only,
+        )
+        ext = cycle.get("external_feeds") or {}
+        rlc = cycle.get("risk_level_counts") or {}
+        scored_count = sum(int(v) for v in rlc.values()) if rlc else int(cycle.get("telemetry_ingested", 0))
+        return {
+            "ok": True,
+            "feed_status": str(ext.get("feed_status", "CACHED")),
+            "state_demand_mw": ext.get("state_demand_mw"),
+            "bescom_mw": ext.get("bescom_mw"),
+            "grid_freq_hz": ext.get("grid_freq_hz"),
+            "avg_ambient_c": ext.get("avg_ambient_c"),
+            "snapshots_written": scored_count,
+            "cycle": cycle,
+        }
+    except Exception as exc:
+        logger.exception("Live grid feed sync failed")
+        return {
+            "ok": False,
+            "feed_status": "ERROR",
+            "error": f"{type(exc).__name__}: {exc}",
+        }
 
 
 def send_test_ntfy_alert(
@@ -413,11 +572,22 @@ def load_external_provenance(db: Any, settings: GridSettings) -> dict[str, Any]:
         )
 
     state_demand_mw: float | None = None
+    state_generation_mw: float | None = None
     bescom_mw: float | None = None
     grid_freq_hz: float | None = None
     ncep_renewables_mw: float | None = None
+    pavagada_solar_mw: float | None = None
+    cgs_mw: float | None = None
     ui_deviation_mw: float | None = None
+    escoms: dict[str, float] = {}
     avg_ambient_c: float | None = None
+    avg_humidity_pct: float | None = None
+    avg_wind_speed_kmh: float | None = None
+    weather_by_substation: dict[str, dict[str, Any]] = {}
+    kptcl_status = "CACHED"
+    weather_status = "CACHED"
+    kptcl_timestamp: datetime | None = None
+    weather_timestamp: datetime | None = None
     ambient_source = "OPEN-METEO"
     feed_status = "CACHED"
     data_origin = "LIVE_KPTCL_HYBRID"
@@ -425,17 +595,30 @@ def load_external_provenance(db: Any, settings: GridSettings) -> dict[str, Any]:
     if kptcl_doc and isinstance(kptcl_doc.get("payload"), dict):
         p = kptcl_doc["payload"]
         state_demand_mw = float(p["state_demand_mw"]) if p.get("state_demand_mw") is not None else None
+        state_generation_mw = float(p["state_generation_mw"]) if p.get("state_generation_mw") is not None else None
         bescom_mw = float(p["bescom_mw"]) if p.get("bescom_mw") is not None else None
         grid_freq_hz = float(p["grid_freq_hz"]) if p.get("grid_freq_hz") is not None else None
         ncep_renewables_mw = float(p["ncep_renewables_mw"]) if p.get("ncep_renewables_mw") is not None else None
+        pavagada_solar_mw = float(p["pavagada_solar_mw"]) if p.get("pavagada_solar_mw") is not None else None
+        cgs_mw = float(p["cgs_mw"]) if p.get("cgs_mw") is not None else None
         ui_deviation_mw = float(p["ui_deviation_mw"]) if p.get("ui_deviation_mw") is not None else None
-        feed_status = "LIVE" if str(kptcl_doc.get("status", "")).upper() == "LIVE" else "CACHED"
+        if isinstance(p.get("escoms"), dict):
+            escoms = {str(k): round(float(v), 1) for k, v in p["escoms"].items() if v is not None}
+        kptcl_status = str(kptcl_doc.get("status", "CACHED")).upper()
+        kptcl_timestamp = kptcl_doc.get("timestamp") if isinstance(kptcl_doc.get("timestamp"), datetime) else None
+        feed_status = "LIVE" if kptcl_status == "LIVE" else "CACHED"
 
     if weather_doc and isinstance(weather_doc.get("payload"), dict):
         wp = weather_doc["payload"]
         avg_ambient_c = float(wp["avg_ambient_c"]) if wp.get("avg_ambient_c") is not None else None
+        avg_humidity_pct = float(wp["avg_humidity_pct"]) if wp.get("avg_humidity_pct") is not None else None
+        avg_wind_speed_kmh = float(wp["avg_wind_speed_kmh"]) if wp.get("avg_wind_speed_kmh") is not None else None
+        if isinstance(wp.get("substations"), dict):
+            weather_by_substation = dict(wp["substations"])
+        weather_status = str(weather_doc.get("status", "CACHED")).upper()
+        weather_timestamp = weather_doc.get("timestamp") if isinstance(weather_doc.get("timestamp"), datetime) else None
         ambient_source = "OPEN-METEO"
-        if str(weather_doc.get("status", "")).upper() == "LIVE" and feed_status != "LIVE":
+        if weather_status == "LIVE" and feed_status != "LIVE":
             feed_status = "LIVE"
 
     if latest_tel:
@@ -444,6 +627,8 @@ def load_external_provenance(db: Any, settings: GridSettings) -> dict[str, Any]:
             raw_sd = ext_ctx.get("state_demand_mw", latest_tel.get("karnataka_demand_mw"))
             if raw_sd is not None:
                 state_demand_mw = float(raw_sd)
+        if state_generation_mw is None and ext_ctx.get("state_generation_mw") is not None:
+            state_generation_mw = float(ext_ctx["state_generation_mw"])
         if bescom_mw is None:
             raw_b = ext_ctx.get("bescom_mw", latest_tel.get("bescom_mw"))
             if raw_b is not None:
@@ -454,6 +639,8 @@ def load_external_provenance(db: Any, settings: GridSettings) -> dict[str, Any]:
                 grid_freq_hz = float(raw_f)
         if ncep_renewables_mw is None and ext_ctx.get("ncep_renewables_mw") is not None:
             ncep_renewables_mw = float(ext_ctx["ncep_renewables_mw"])
+        if pavagada_solar_mw is None and ext_ctx.get("pavagada_solar_mw") is not None:
+            pavagada_solar_mw = float(ext_ctx["pavagada_solar_mw"])
         if ui_deviation_mw is None and ext_ctx.get("ui_deviation_mw") is not None:
             ui_deviation_mw = float(ext_ctx["ui_deviation_mw"])
         if avg_ambient_c is None:
@@ -468,18 +655,41 @@ def load_external_provenance(db: Any, settings: GridSettings) -> dict[str, Any]:
             feed_status = "LIVE"
 
     topology_source_label = "OSM BENGALURU (KPTCL/BESCOM)"
+    substation_names: dict[str, str] = {}
     if settings.topology_collection in existing:
-        osm_cnt = get_topology_collection(db, settings).count_documents({"topology_source": {"$regex": "^osm"}})
+        topo_coll = get_topology_collection(db, settings)
+        osm_cnt = topo_coll.count_documents({"topology_source": {"$regex": "^osm"}})
         if osm_cnt == 0:
             topology_source_label = "BENGALURU GRID MODEL (KPTCL/BESCOM)"
+        for sdoc in topo_coll.find({"asset_type": "substation"}, {"_id": 0, "asset_id": 1, "name": 1}):
+            if sdoc.get("asset_id"):
+                substation_names[str(sdoc["asset_id"])] = str(sdoc.get("name") or sdoc["asset_id"])
+
+    latest_feed_ts = max(
+        (ts for ts in (kptcl_timestamp, weather_timestamp) if ts is not None),
+        default=None,
+    )
 
     return {
         "state_demand_mw": round(state_demand_mw, 1) if state_demand_mw is not None else None,
+        "state_generation_mw": round(state_generation_mw, 1) if state_generation_mw is not None else None,
         "bescom_mw": round(bescom_mw, 1) if bescom_mw is not None else None,
         "grid_freq_hz": round(grid_freq_hz, 2) if grid_freq_hz is not None else 50.0,
         "ncep_renewables_mw": round(ncep_renewables_mw, 1) if ncep_renewables_mw is not None else None,
+        "pavagada_solar_mw": round(pavagada_solar_mw, 1) if pavagada_solar_mw is not None else None,
+        "cgs_mw": round(cgs_mw, 1) if cgs_mw is not None else None,
         "ui_deviation_mw": round(ui_deviation_mw, 1) if ui_deviation_mw is not None else None,
+        "escoms": escoms,
         "avg_ambient_c": round(avg_ambient_c, 1) if avg_ambient_c is not None else None,
+        "avg_humidity_pct": round(avg_humidity_pct, 1) if avg_humidity_pct is not None else None,
+        "avg_wind_speed_kmh": round(avg_wind_speed_kmh, 1) if avg_wind_speed_kmh is not None else None,
+        "weather_by_substation": weather_by_substation,
+        "substation_names": substation_names,
+        "kptcl_status": kptcl_status,
+        "weather_status": weather_status,
+        "kptcl_timestamp": kptcl_timestamp,
+        "weather_timestamp": weather_timestamp,
+        "latest_feed_timestamp": latest_feed_ts,
         "ambient_source": ambient_source,
         "feed_status": feed_status,
         "topology_source_label": topology_source_label,
@@ -667,6 +877,10 @@ def _normalize_risk_doc(doc: dict[str, Any], topo: dict[str, Any] | None = None)
         "recommended_action": str(action),
         "window_end": doc.get("window_end"),
         "operator": str(t.get("operator") or "BESCOM/KPTCL"),
+        "upstream_feeder_id": t.get("upstream_feeder_id"),
+        "voltage_kv": float(t["voltage_kv"]) if t.get("voltage_kv") is not None else None,
+        "osm_id": str(t["osm_id"]) if t.get("osm_id") else None,
+        "topology_source": str(t.get("topology_source") or "synthetic_model"),
         "lon": coords[0],
         "lat": coords[1],
     }
@@ -890,7 +1104,22 @@ def load_asset_telemetry_df(
         if df["ambient_temp_c"].notna().any():
             df["ambient_temp_c"] = df["ambient_temp_c"].ffill().bfill()
         else:
-            df["ambient_temp_c"] = 31.0
+            fallback_amb = 31.0
+            try:
+                sid = str(((docs[-1].get("metadata") or {}).get("substation_id")) or "")
+                wx_doc = get_external_feeds_collection(db, settings).find_one(
+                    {"source": "open_meteo"}, {"_id": 0}, sort=[("timestamp", -1)]
+                )
+                if wx_doc and isinstance(wx_doc.get("payload"), dict):
+                    wp = wx_doc["payload"]
+                    sub_wx = (wp.get("substations") or {}).get(sid) or {}
+                    if sub_wx.get("temperature_c") is not None:
+                        fallback_amb = round(float(sub_wx["temperature_c"]), 2)
+                    elif wp.get("avg_ambient_c") is not None:
+                        fallback_amb = round(float(wp["avg_ambient_c"]), 2)
+            except Exception:
+                pass
+            df["ambient_temp_c"] = fallback_amb
     return df
 
 

@@ -516,3 +516,36 @@ def test_streamlit_cloud_secrets_sync_and_cached_probe(monkeypatch: pytest.Monke
     assert dashboard._probe_mongodb_cached(fake_st, cfg, force_demo=True) == (False, "")
     assert calls == 1
 
+
+def test_real_osm_demo_bootstrap_and_live_feed_sync(settings: GridSettings) -> None:
+    from src.ui import dashboard
+
+    demo_db, meta = dashboard.build_demo_database(
+        fault_profile="mixed_stress",
+        duration_minutes=15,
+        settings=settings,
+        use_real_osm=True,
+        use_live_feeds=False,
+    )
+    assert meta["live_feed_status"] == "OFFLINE"
+
+    frames = dashboard._load_dashboard_frames(demo_db, settings, zone_type=None)
+    risk_df = frames["risk_df"]
+    assert len(risk_df) == 60
+    assert {"upstream_feeder_id", "voltage_kv", "osm_id", "topology_source"}.issubset(risk_df.columns)
+    assert risk_df["osm_id"].notna().all()
+
+    sync_res = dashboard.sync_live_grid_feeds_now(demo_db, settings, offline_only=True)
+    assert sync_res["ok"] is True
+    assert sync_res["snapshots_written"] == 60
+
+    prov = dashboard.load_external_provenance(demo_db, settings)
+    assert prov["topology_source_label"] == "OSM BENGALURU (KPTCL/BESCOM)"
+    assert prov["state_demand_mw"] is not None
+    assert prov["bescom_mw"] is not None
+    assert prov["avg_ambient_c"] is not None
+    assert isinstance(prov["escoms"], dict) and "BESCOM" in prov["escoms"]
+    assert isinstance(prov["weather_by_substation"], dict) and len(prov["weather_by_substation"]) >= 6
+    assert isinstance(prov["substation_names"], dict) and len(prov["substation_names"]) >= 6
+
+

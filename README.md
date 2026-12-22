@@ -1,10 +1,14 @@
 # Grid Risk Engine (MongoDB)
 
+[![Live Demo](https://img.shields.io/badge/Live%20ADMS%20Control%20Room-grid--risk--engine.streamlit.app-10B981?style=for-the-badge&logo=streamlit&logoColor=white)](https://grid-risk-engine.streamlit.app/)
+
 **Large-Scale Energy & Power Grid Data Processing, Real-Time Closed-Loop Risk Assessment, and Multi-Channel Alerting using MongoDB**
 
-A modular power grid telemetry ingestion, MongoDB Time Series analytics (`$setWindowFields`, `$graphLookup`, idempotent `$merge`), closed-loop incident auto-verification, multi-channel alerting (`ntfy` phone push + optional Email SMTP + optional Telegram), token-authenticated FastAPI action callbacks, query-index benchmarking, and an ISA-101 / ISA-18.2 4-level ADMS Control Room (`src/ui/dashboard.py`) built with Python 3.11+, Pydantic, and PyMongo.
+A modular power grid telemetry ingestion, MongoDB Time Series analytics (`$setWindowFields`, `$graphLookup`, idempotent `$merge`), live Karnataka KPTCL SLDC + Open-Meteo Bengaluru weather + OpenStreetMap substation digital twin, closed-loop incident auto-verification, multi-channel alerting (`ntfy` phone push + optional Email SMTP + optional Telegram), token-authenticated FastAPI action callbacks, query-index benchmarking, and an ISA-101 / ISA-18.2 4-level ADMS Control Room (`src/ui/dashboard.py`) built with Python 3.11+, Pydantic, and PyMongo.
 
-> Ready for a live presentation? Follow the 3-minute closed-loop script in [docs/DEMO_WALKTHROUGH.md](docs/DEMO_WALKTHROUGH.md) or launch all services in one command with `.\scripts\start_demo.ps1`.
+> **Live Cloud Control Room:** Open [grid-risk-engine.streamlit.app](https://grid-risk-engine.streamlit.app/) to explore live KPTCL SLDC Karnataka grid loads, Bengaluru Open-Meteo weather, OSM substation topology links, and interactive fault/mitigation dispatch in your browser.
+>
+> Ready for a local live presentation? Follow the 3-minute closed-loop script in [docs/DEMO_WALKTHROUGH.md](docs/DEMO_WALKTHROUGH.md) or launch all services in one command with `.\scripts\start_demo.ps1`.
 
 ---
 
@@ -166,6 +170,18 @@ Start MongoDB (`docker compose up -d`), seed Bengaluru topology + on-call contac
 ```
 
 *(If running a local standalone `mongod` without Docker, pass `-SkipDocker`; `start_demo.ps1` automatically enables `--poll-fallback` on the watcher.)*
+
+### 3. Free Cloud Deployment (Streamlit Community Cloud + Live Data)
+The live deployment at [grid-risk-engine.streamlit.app](https://grid-risk-engine.streamlit.app/) runs directly from `src/ui/dashboard.py` on **Streamlit Community Cloud** with **real Bengaluru OSM KPTCL/BESCOM substations**, **live KPTCL SLDC Karnataka grid telemetry**, and **live Open-Meteo substation micro-weather** enabled out of the box.
+
+To add **24/7 persistent MongoDB Time Series storage** for free:
+1. Create a free **MongoDB Atlas M0** sandbox cluster and allow network access (`0.0.0.0/0`).
+2. In Streamlit Community Cloud (**App Settings → Secrets**), set:
+   ```toml
+   MONGODB_URI = "mongodb+srv://<username>:<password>@<cluster-host>/grid_risk_engine?retryWrites=true&w=majority"
+   MONGODB_DB = "grid_risk_engine"
+   ```
+3. Reboot the app and switch **Data Source** to **Live MongoDB** in the sidebar.
 
 ---
 

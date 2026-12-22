@@ -8,25 +8,38 @@ from typing import Any
 from src.ui.styles import RISK_LEVEL_COLORS
 
 
-def render_sidebar_brand(slot: Any, *, source_mode: str, live_reachable: bool) -> None:
-    """Render compact SCADA brand lockup with connection indicator dot."""
-    if source_mode == "In-Memory Demo":
+def render_sidebar_brand(
+    slot: Any,
+    *,
+    source_mode: str,
+    live_reachable: bool,
+    live_feeds_active: bool = False,
+) -> None:
+    """Render compact SCADA brand lockup with live connection indicator dot."""
+    if source_mode == "Live MongoDB" and live_reachable:
+        conn_dot = "#10B981"
+        conn_label = "CONNECTED: MONGODB LIVE"
+        dot_cls = "adms-live-beacon"
+    elif source_mode == "In-Memory Demo" and live_feeds_active:
+        conn_dot = "#10B981"
+        conn_label = "LIVE HYBRID FEEDS"
+        dot_cls = "adms-live-beacon"
+    elif source_mode == "In-Memory Demo":
         conn_dot = "#CA8A04"
         conn_label = "DEMO MODE"
-    elif live_reachable:
-        conn_dot = "#10B981"
-        conn_label = "CONNECTED: LOCAL REPLICA"
+        dot_cls = "adms-conn-dot"
     else:
         conn_dot = "#DC2626"
         conn_label = "DISCONNECTED"
+        dot_cls = "adms-conn-dot"
 
     slot.markdown(
         f"""
         <div class="adms-sidebar-brand">
-            <div class="adms-sidebar-kicker">SCADA // ADMS v2.4</div>
-            <div class="adms-sidebar-sub">MongoDB Grid Telemetry Engine</div>
+            <div class="adms-sidebar-kicker">SCADA // ADMS v3.0</div>
+            <div class="adms-sidebar-sub">Bengaluru Live Grid Digital Twin</div>
             <div class="adms-sidebar-conn">
-                <span class="adms-conn-dot" style="background-color:{conn_dot};"></span>
+                <span class="{dot_cls}" style="background-color:{conn_dot};margin-right:0;"></span>
                 <span>{conn_label}</span>
             </div>
         </div>
@@ -41,6 +54,7 @@ def render_adms_header(
     operator_name: str,
     sync_utc_str: str,
     source_mode: str,
+    feed_status: str = "",
 ) -> None:
     """Render single-row state-reactive ADMS command header bar."""
     import streamlit as st
@@ -63,7 +77,13 @@ def render_adms_header(
         cond_cls = "adms-pill-normal"
         hdr_cls = "adms-header-normal"
 
-    src_tag = "MONGODB LIVE" if source_mode == "Live MongoDB" else "IN-MEMORY DEMO"
+    if source_mode == "Live MongoDB":
+        src_tag = "MONGODB LIVE"
+    elif str(feed_status).upper() == "LIVE":
+        src_tag = "LIVE HYBRID TWIN"
+    else:
+        src_tag = "IN-MEMORY DEMO"
+
     op_esc = html.escape(operator_name)
     sync_esc = html.escape(sync_utc_str)
     st.markdown(
@@ -71,7 +91,7 @@ def render_adms_header(
         <div class="adms-header {hdr_cls}">
             <div class="adms-header-left">
                 <div class="adms-title">GRID RISK ENGINE // ADMS CONTROL ROOM</div>
-                <div class="adms-subtitle">Large-Scale Energy &amp; Power Grid Data Processing and Risk Assessment (MongoDB Time Series)</div>
+                <div class="adms-subtitle">Real-Time Bengaluru Power Grid Digital Twin -- KPTCL SLDC + Open-Meteo + MongoDB Time Series</div>
             </div>
             <div class="adms-status-group">
                 <span class="adms-pill {cond_cls}">{cond_text}</span>
@@ -87,73 +107,118 @@ def render_adms_header(
 def render_external_telemetry_strip(provenance: dict[str, Any]) -> None:
     """Render compact zero-emoji LIVE EXTERNAL TELEMETRY // KPTCL SLDC + OPEN-METEO bar."""
     import streamlit as st
+    from src.ui.styles import ensure_utc
 
     def _fmt_val_unit(val_str: str | None, unit: str) -> str:
         if val_str is None:
             return "N/A"
         return f'{html.escape(val_str)}<span class="adms-ext-unit">{html.escape(unit)}</span>'
 
-    sd_html = _fmt_val_unit(
-        f"{provenance['state_demand_mw']:,.0f}" if provenance.get("state_demand_mw") is not None else None,
-        "MW",
-    )
-    bescom_html = _fmt_val_unit(
-        f"{provenance['bescom_mw']:,.0f}" if provenance.get("bescom_mw") is not None else None,
-        "MW",
-    )
+    sd_val = provenance.get("state_demand_mw")
+    gen_val = provenance.get("state_generation_mw")
+    bescom_val = provenance.get("bescom_mw")
     freq_val = provenance.get("grid_freq_hz")
-    freq_html = _fmt_val_unit(f"{freq_val:.2f}" if freq_val is not None else "50.00", "Hz")
-    ncep_html = _fmt_val_unit(
-        f"{provenance['ncep_renewables_mw']:,.0f}" if provenance.get("ncep_renewables_mw") is not None else None,
-        "MW",
-    )
+    ncep_val = provenance.get("ncep_renewables_mw")
+    pavagada_val = provenance.get("pavagada_solar_mw")
     ui_val = provenance.get("ui_deviation_mw")
+    amb_val = provenance.get("avg_ambient_c")
+    hum_val = provenance.get("avg_humidity_pct")
+    wind_val = provenance.get("avg_wind_speed_kmh")
+
+    sd_html = _fmt_val_unit(f"{sd_val:,.0f}" if sd_val is not None else None, "MW")
+    gen_html = _fmt_val_unit(f"{gen_val:,.0f}" if gen_val is not None else None, "MW")
+    bescom_html = _fmt_val_unit(f"{bescom_val:,.0f}" if bescom_val is not None else None, "MW")
+    freq_html = _fmt_val_unit(f"{freq_val:.2f}" if freq_val is not None else "50.00", "Hz")
+    ncep_html = _fmt_val_unit(f"{ncep_val:,.0f}" if ncep_val is not None else None, "MW")
     ui_html = _fmt_val_unit(f"{ui_val:+,.1f}" if ui_val is not None else "0.0", "MW")
-    amb_html = _fmt_val_unit(
-        f"{provenance['avg_ambient_c']:.1f}" if provenance.get("avg_ambient_c") is not None else None,
-        "°C",
+    amb_html = _fmt_val_unit(f"{amb_val:.1f}" if amb_val is not None else None, "°C")
+
+    bescom_share = (
+        f"{(100.0 * bescom_val / sd_val):.1f}% of Karnataka"
+        if (bescom_val is not None and sd_val and sd_val > 0)
+        else "Bengaluru Metro"
     )
+    gen_sub = (
+        f"Balance {(gen_val - sd_val):+,.0f} MW"
+        if (gen_val is not None and sd_val is not None)
+        else "State Generation"
+    )
+    ncep_sub = (
+        f"Pavagada {pavagada_val:,.0f} MW"
+        if pavagada_val is not None
+        else f"{(100.0 * ncep_val / sd_val):.1f}% of Demand"
+        if (ncep_val is not None and sd_val and sd_val > 0)
+        else "NCEP Renewables"
+    )
+    wx_sub_parts = []
+    if hum_val is not None:
+        wx_sub_parts.append(f"RH {hum_val:.0f}%")
+    if wind_val is not None:
+        wx_sub_parts.append(f"Wind {wind_val:.1f} km/h")
+    wx_sub = " | ".join(wx_sub_parts) if wx_sub_parts else "Bengaluru Stations"
+
     status_txt = str(provenance.get("feed_status", "CACHED")).upper()
-    status_cls = "adms-ext-val-live" if status_txt == "LIVE" else "adms-ext-val-cached"
+    is_live = status_txt == "LIVE"
+    status_cls = "adms-ext-val-live" if is_live else "adms-ext-val-cached"
+    bar_cls = "adms-ext-bar-live" if is_live else "adms-ext-bar-cached"
+    beacon_cls = "adms-live-beacon" if is_live else "adms-cached-beacon"
     ui_cls = "adms-ext-val-warn" if (ui_val is not None and abs(ui_val) >= 250.0) else ""
     freq_cls = "adms-ext-val-warn" if (freq_val is not None and (freq_val < 49.90 or freq_val > 50.05)) else ""
     topo_txt = str(provenance.get("topology_source_label", "OSM BENGALURU (KPTCL/BESCOM)"))
 
+    feed_ts = ensure_utc(provenance.get("latest_feed_timestamp"))
+    feed_ts_str = feed_ts.strftime("%H:%M:%S UTC") if feed_ts else "LOCAL CACHE"
+    kptcl_st = str(provenance.get("kptcl_status", status_txt)).upper()
+    wx_st = str(provenance.get("weather_status", status_txt)).upper()
+    feed_sub = f"SLDC:{kptcl_st} | WX:{wx_st}"
+
     st.markdown(
         f"""
-        <div class="adms-ext-bar">
+        <div class="adms-ext-bar {bar_cls}">
             <div class="adms-ext-bar-hdr">
-                <span class="adms-ext-tag">LIVE EXTERNAL TELEMETRY // KPTCL SLDC + OPEN-METEO</span>
-                <span class="adms-ext-topo">TOPOLOGY: {html.escape(topo_txt)}</span>
+                <span class="adms-ext-tag"><span class="{beacon_cls}"></span>LIVE EXTERNAL TELEMETRY // KPTCL SLDC + OPEN-METEO</span>
+                <span class="adms-ext-topo">TOPOLOGY: {html.escape(topo_txt)} | SYNC: {html.escape(feed_ts_str)}</span>
             </div>
             <div class="adms-ext-grid">
                 <div class="adms-ext-cell">
                     <div class="adms-ext-lbl">STATE DEMAND</div>
                     <div class="adms-ext-val">{sd_html}</div>
+                    <div class="adms-ext-sub">Karnataka SLDC</div>
+                </div>
+                <div class="adms-ext-cell">
+                    <div class="adms-ext-lbl">STATE GEN</div>
+                    <div class="adms-ext-val">{gen_html}</div>
+                    <div class="adms-ext-sub">{html.escape(gen_sub)}</div>
                 </div>
                 <div class="adms-ext-cell">
                     <div class="adms-ext-lbl">BESCOM LOAD</div>
                     <div class="adms-ext-val">{bescom_html}</div>
+                    <div class="adms-ext-sub">{html.escape(bescom_share)}</div>
                 </div>
                 <div class="adms-ext-cell">
                     <div class="adms-ext-lbl">GRID FREQ</div>
                     <div class="adms-ext-val {freq_cls}">{freq_html}</div>
+                    <div class="adms-ext-sub">Band 49.90-50.05 Hz</div>
                 </div>
                 <div class="adms-ext-cell">
                     <div class="adms-ext-lbl">RENEWABLES</div>
                     <div class="adms-ext-val">{ncep_html}</div>
+                    <div class="adms-ext-sub">{html.escape(ncep_sub)}</div>
                 </div>
                 <div class="adms-ext-cell">
                     <div class="adms-ext-lbl">UI DEVIATION</div>
                     <div class="adms-ext-val {ui_cls}">{ui_html}</div>
+                    <div class="adms-ext-sub">Schedule vs Actual</div>
                 </div>
                 <div class="adms-ext-cell">
                     <div class="adms-ext-lbl">AMBIENT TEMP</div>
                     <div class="adms-ext-val">{amb_html}</div>
+                    <div class="adms-ext-sub">{html.escape(wx_sub)}</div>
                 </div>
                 <div class="adms-ext-cell">
                     <div class="adms-ext-lbl">FEED STATUS</div>
                     <div class="adms-ext-val {status_cls}">{html.escape(status_txt)}</div>
+                    <div class="adms-ext-sub">{html.escape(feed_sub)}</div>
                 </div>
             </div>
         </div>
@@ -276,6 +341,59 @@ def render_equipment_faceplate(asset_info: Any) -> None:
                 <div class="adms-fp-lbl">Distribution Zone</div>
                 <div class="adms-fp-val">{html.escape(str(asset_info['zone_type']).upper())}</div>
             </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_asset_lineage_strip(asset_info: Any, provenance: dict[str, Any] | None = None) -> None:
+    """Render compact topology lineage + live substation micro-weather bar for L2 Diagnostics."""
+    import streamlit as st
+
+    prov = provenance or {}
+    sid = str(asset_info["substation_id"])
+    fdr = str(asset_info["feeder_id"])
+    aid = str(asset_info["asset_id"])
+    upstream = asset_info.get("upstream_feeder_id") if hasattr(asset_info, "get") else None
+    sub_names = prov.get("substation_names") or {}
+    sub_label = f"{sid} ({sub_names[sid]})" if sid in sub_names else sid
+
+    hops: list[str] = [sub_label]
+    if upstream and str(upstream) not in {sid, fdr, aid}:
+        hops.append(str(upstream))
+    if fdr and fdr not in {sid, aid} and fdr not in hops:
+        hops.append(fdr)
+    if aid not in hops:
+        hops.append(aid)
+    path_txt = " -> ".join(hops)
+
+    op = str(asset_info.get("operator", "BESCOM/KPTCL")) if hasattr(asset_info, "get") else "BESCOM/KPTCL"
+    kv = asset_info.get("voltage_kv") if hasattr(asset_info, "get") else None
+    kv_txt = f"{float(kv):.0f} kV" if kv is not None and str(kv) != "nan" else ""
+    osm_id = asset_info.get("osm_id") if hasattr(asset_info, "get") else None
+    meta_bits = [bit for bit in (op, kv_txt, f"OSM:{osm_id}" if osm_id else "") if bit]
+    meta_txt = " | ".join(meta_bits)
+
+    wx_map = prov.get("weather_by_substation") or {}
+    sub_wx = wx_map.get(sid)
+    if isinstance(sub_wx, dict) and sub_wx.get("temperature_c") is not None:
+        wx_txt = (
+            f"OPEN-METEO STATION: {float(sub_wx['temperature_c']):.1f} °C"
+            f" | RH {float(sub_wx.get('relative_humidity_pct', 55.0)):.0f}%"
+            f" | WIND {float(sub_wx.get('wind_speed_kmh', 8.5)):.1f} km/h"
+        )
+    elif prov.get("avg_ambient_c") is not None:
+        wx_txt = f"BENGALURU AMBIENT: {float(prov['avg_ambient_c']):.1f} °C"
+    else:
+        wx_txt = "AMBIENT WEATHER: CACHED"
+
+    st.markdown(
+        f"""
+        <div class="adms-lineage-bar">
+            <span class="adms-lineage-path">LINEAGE: {html.escape(path_txt)}</span>
+            <span>{html.escape(meta_txt)}</span>
+            <span class="adms-lineage-wx">{html.escape(wx_txt)}</span>
         </div>
         """,
         unsafe_allow_html=True,

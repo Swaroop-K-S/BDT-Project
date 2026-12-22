@@ -15,6 +15,7 @@ from src.alerts.incident_manager import (
 from src.alerts.verifier import verify_active_incidents
 from src.config import GridSettings
 from src.ui.components import (
+    render_asset_lineage_strip,
     render_equipment_faceplate,
     render_external_telemetry_strip,
     render_feedback_banner,
@@ -29,6 +30,7 @@ from src.ui.data import (
     load_benchmark_report_json,
     load_benchmark_report_markdown,
     send_test_ntfy_alert,
+    sync_live_grid_feeds_now,
 )
 from src.ui.styles import (
     PLOTLY_CONFIG,
@@ -62,8 +64,9 @@ def render_tab_l1_overview(
     operator_name: str,
     source_mode: str,
     can_trigger: bool,
+    live_feeds_enabled: bool = True,
 ) -> None:
-    """Render L1 // SYSTEM OVERVIEW: external telemetry bar, 6 KPIs, dispatch, map & leaderboard."""
+    """Render L1 // SYSTEM OVERVIEW: external telemetry bar, 6 KPIs, dispatch, map, live grid mix & leaderboard."""
     import pandas as pd
     import plotly.express as px
     import plotly.graph_objects as go
@@ -140,13 +143,13 @@ def render_tab_l1_overview(
 
     st.space("small")
 
-    # Fault & Mitigation Dispatch Bar
+    # Fault & Mitigation Dispatch Bar (with live KPTCL + Open-Meteo sync)
     ctrl_state = get_control_state(db, settings)
     current_mode = str(ctrl_state.get("scenario_mode", "normal"))
     feeder_choices = sorted(risk_df["feeder_id"].dropna().unique().tolist())
     default_target = ctrl_state.get("target_feeder_id")
     default_idx = feeder_choices.index(default_target) if default_target in feeder_choices else 0
-    is_demo_mode = source_mode == "In-Memory Demo"
+    use_offline_only = not live_feeds_enabled
 
     with st.container(border=True):
         dispatch_fb = st.session_state.get("l1_dispatch_feedback")
@@ -156,10 +159,10 @@ def render_tab_l1_overview(
             hdr_meta = f"[{fb_ts}] {fb_msg}" if fb_ts else fb_msg
             hdr_tone = str(dispatch_fb.get("tone", "ok"))
         else:
-            hdr_meta = "LIVE CONTROL STATE // MONGODB"
+            hdr_meta = "LIVE HYBRID CONTROL STATE // KPTCL + MONGODB"
             hdr_tone = ""
         render_panel_header("FAULT & MITIGATION DISPATCH", hdr_meta, meta_tone=hdr_tone)
-        d_mode, d_sel, d_b1, d_b2, d_b3, d_b4 = st.columns([1.25, 2.0, 1.08, 1.35, 1.35, 1.07])
+        d_mode, d_sel, d_sync, d_b1, d_b2, d_b3, d_b4 = st.columns([1.15, 1.85, 1.15, 1.05, 1.25, 1.22, 1.03])
         mode_cls = (
             "adms-pill-critical"
             if current_mode == "overload_fault"
@@ -184,6 +187,29 @@ def render_tab_l1_overview(
             index=default_idx if feeder_choices else 0,
             label_visibility="collapsed",
         )
+        if d_sync.button("Sync Live Feeds", key="btn_sync_live_feeds", disabled=not can_trigger, width="stretch"):
+            with st.spinner("Polling KPTCL SLDC + Open-Meteo Bengaluru weather & running hybrid cycle..."):
+                sres = sync_live_grid_feeds_now(db, settings, offline_only=use_offline_only)
+            if sres.get("ok"):
+                sd_txt = f"{sres['state_demand_mw']:,.0f} MW" if sres.get("state_demand_mw") is not None else "n/a"
+                f_txt = f"{sres['grid_freq_hz']:.2f} Hz" if sres.get("grid_freq_hz") is not None else "n/a"
+                a_txt = f"{sres['avg_ambient_c']:.1f} C" if sres.get("avg_ambient_c") is not None else "n/a"
+                st.session_state["l1_dispatch_feedback"] = {
+                    "tone": "ok",
+                    "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                    "message": (
+                        f"LIVE SYNC [{sres['feed_status']}] -- Karnataka {sd_txt} | "
+                        f"{f_txt} | Bengaluru {a_txt} ({sres['snapshots_written']} assets scored)."
+                    ),
+                }
+            else:
+                st.session_state["l1_dispatch_feedback"] = {
+                    "tone": "critical",
+                    "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                    "message": f"LIVE SYNC FAILED -- {sres.get('error', 'unknown error')}",
+                }
+            _rerun_control_room()
+
         if d_b1.button("Inject Fault", key="btn_dispatch_fault", disabled=not can_trigger, width="stretch"):
             with st.spinner(f"Injecting overload fault on {target_feeder}..."):
                 execute_control_action(
@@ -192,7 +218,7 @@ def render_tab_l1_overview(
                     scenario_mode="overload_fault",
                     target_feeder=target_feeder,
                     operator_name=operator_name,
-                    offline_only=is_demo_mode,
+                    offline_only=use_offline_only,
                 )
             st.session_state["l1_dispatch_feedback"] = {
                 "tone": "critical",
@@ -209,7 +235,7 @@ def render_tab_l1_overview(
                     scenario_mode="crew_repair",
                     target_feeder=target_feeder,
                     operator_name=operator_name,
-                    offline_only=is_demo_mode,
+                    offline_only=use_offline_only,
                 )
             st.session_state["l1_dispatch_feedback"] = {
                 "tone": "ok",
@@ -226,7 +252,7 @@ def render_tab_l1_overview(
                     scenario_mode="normal",
                     target_feeder=None,
                     operator_name=operator_name,
-                    offline_only=is_demo_mode,
+                    offline_only=use_offline_only,
                 )
             st.session_state["l1_dispatch_feedback"] = {
                 "tone": "ok",
@@ -255,7 +281,7 @@ def render_tab_l1_overview(
         with st.container(border=True):
             render_panel_header(
                 "GEOSPATIAL SUBSTATION & FEEDER RISK MAP",
-                f"BENGALURU GRID // {len(filtered_risk)} ASSETS",
+                f"BENGALURU GRID // {len(filtered_risk)} ASSETS + TOPOLOGY LINKS",
             )
             map_df = filtered_risk.dropna(subset=["lat", "lon"]).copy()
             if not map_df.empty:
@@ -273,6 +299,7 @@ def render_tab_l1_overview(
                     size_max=20,
                     hover_name="asset_id",
                     hover_data={
+                        "asset_name": True,
                         "priority_tag": True,
                         "operator": True,
                         "substation_id": True,
@@ -286,6 +313,7 @@ def render_tab_l1_overview(
                         "risk_level": False,
                     },
                     labels={
+                        "asset_name": "Station / Name",
                         "priority_tag": "Priority",
                         "operator": "Operator",
                         "substation_id": "Substation",
@@ -298,16 +326,54 @@ def render_tab_l1_overview(
                     color_discrete_map=RISK_LEVEL_COLORS,
                     category_orders={"risk_level": list(RISK_LEVEL_ORDER)},
                     map_style="carto-darkmatter",
-                    center={"lat": 12.9716, "lon": 77.5946},
-                    zoom=11,
+                    center={"lat": float(map_df["lat"].mean()), "lon": float(map_df["lon"].mean())},
+                    zoom=10.7,
                 )
+
+                # Overlay subtle hierarchical feeder-to-substation network links
+                coord_lookup = {
+                    str(r["asset_id"]): (float(r["lat"]), float(r["lon"]))
+                    for _, r in map_df.iterrows()
+                }
+                edge_lats: list[float | None] = []
+                edge_lons: list[float | None] = []
+                for _, r in map_df.iterrows():
+                    aid = str(r["asset_id"])
+                    parent_id = None
+                    up = r.get("upstream_feeder_id")
+                    fdr = str(r.get("feeder_id", ""))
+                    sid = str(r.get("substation_id", ""))
+                    if fdr and fdr != aid and fdr in coord_lookup:
+                        parent_id = fdr
+                    elif up and str(up) != aid and str(up) in coord_lookup:
+                        parent_id = str(up)
+                    elif sid and sid != aid and sid in coord_lookup:
+                        parent_id = sid
+                    if parent_id is not None:
+                        plat, plon = coord_lookup[parent_id]
+                        edge_lats.extend([plat, float(r["lat"]), None])
+                        edge_lons.extend([plon, float(r["lon"]), None])
+
+                if edge_lats:
+                    line_trace = go.Scattermap(
+                        lat=edge_lats,
+                        lon=edge_lons,
+                        mode="lines",
+                        line=dict(width=1.2, color="rgba(56, 189, 248, 0.28)"),
+                        name="Feeder Links",
+                        hoverinfo="skip",
+                        showlegend=False,
+                    )
+                    fig_map.add_trace(line_trace)
+                    fig_map.data = (fig_map.data[-1],) + fig_map.data[:-1]
+
                 fig_map.update_layout(
                     template="plotly_dark",
                     title=None,
                     font=dict(family="IBM Plex Mono, monospace", size=11, color="#C9D1D9"),
                     paper_bgcolor="rgba(0,0,0,0)",
                     margin=dict(l=0, r=0, t=28, b=0),
-                    height=380,
+                    height=390,
                     legend=dict(
                         orientation="h",
                         yanchor="bottom",
@@ -373,15 +439,136 @@ def render_tab_l1_overview(
                 fig_zone,
                 xaxis_title="Distribution Zone",
                 yaxis_title="Score / Utilization (%)",
-                height=380,
+                height=390,
             )
             st.plotly_chart(fig_zone, width="stretch", config=PLOTLY_CONFIG)
+
+    # Live Karnataka 5-ESCOM Load Breakdown & Bengaluru Substation Micro-Weather Row
+    escoms = provenance.get("escoms") or {}
+    wx_by_sub = provenance.get("weather_by_substation") or {}
+    sub_names = provenance.get("substation_names") or {}
+    if escoms or wx_by_sub:
+        st.space("small")
+        col_escom, col_wx = st.columns(2)
+
+        with col_escom:
+            with st.container(border=True):
+                pav_txt = (
+                    f"PAVAGADA SOLAR: {provenance['pavagada_solar_mw']:,.0f} MW"
+                    if provenance.get("pavagada_solar_mw") is not None
+                    else f"KPTCL SLDC // {str(provenance.get('kptcl_status', 'CACHED')).upper()}"
+                )
+                render_panel_header("KARNATAKA 5-ESCOM LIVE LOAD BREAKDOWN", pav_txt)
+                if escoms:
+                    escom_items = sorted(escoms.items(), key=lambda kv: float(kv[1]), reverse=False)
+                    es_names = [k for k, _ in escom_items]
+                    es_vals = [float(v) for _, v in escom_items]
+                    es_colors = ["#38BDF8" if k == "BESCOM" else "#475569" for k in es_names]
+                    total_escom = sum(es_vals) or 1.0
+                    es_text = [f"{v:,.0f} MW ({(100.0 * v / total_escom):.1f}%)" for v in es_vals]
+                    fig_es = go.Figure(
+                        go.Bar(
+                            x=es_vals,
+                            y=es_names,
+                            orientation="h",
+                            marker_color=es_colors,
+                            text=es_text,
+                            textposition="outside",
+                        )
+                    )
+                    max_es = max(es_vals) if es_vals else 1000.0
+                    fig_es.update_layout(xaxis_range=[0, max_es * 1.32])
+                    apply_isa101_chart_layout(
+                        fig_es,
+                        xaxis_title="Active Utility Load (MW) -- BESCOM Highlighted",
+                        yaxis_title="",
+                        height=280,
+                        show_legend=False,
+                    )
+                    st.plotly_chart(fig_es, width="stretch", config=PLOTLY_CONFIG)
+                else:
+                    st.info("Click Sync Live Feeds to load KPTCL SLDC 5-ESCOM live utility loads.")
+
+        with col_wx:
+            with st.container(border=True):
+                wx_meta = (
+                    f"OPEN-METEO // {str(provenance.get('weather_status', 'CACHED')).upper()} "
+                    f"({len(wx_by_sub)} STATIONS)"
+                )
+                render_panel_header("BENGALURU SUBSTATION WEATHER VS. THERMAL LOAD", wx_meta)
+                if wx_by_sub:
+                    sub_oil_peak = (
+                        filtered_risk.dropna(subset=["max_oil_temp_c"])
+                        .groupby("substation_id")["max_oil_temp_c"]
+                        .max()
+                        .to_dict()
+                        if not filtered_risk.empty
+                        else {}
+                    )
+                    wx_rows = []
+                    for sid, winfo in sorted(wx_by_sub.items()):
+                        if not isinstance(winfo, dict) or winfo.get("temperature_c") is None:
+                            continue
+                        raw_name = sub_names.get(sid, sid)
+                        short_lbl = raw_name.split(" 220")[0].split(" 66")[0].split(" 33")[0][:18]
+                        wx_rows.append(
+                            {
+                                "station": short_lbl,
+                                "substation_id": sid,
+                                "ambient_c": round(float(winfo["temperature_c"]), 1),
+                                "peak_oil_c": round(float(sub_oil_peak[sid]), 1) if sid in sub_oil_peak else None,
+                                "wind_kmh": round(float(winfo.get("wind_speed_kmh", 0.0)), 1),
+                                "humidity_pct": round(float(winfo.get("relative_humidity_pct", 0.0)), 0),
+                            }
+                        )
+                    if wx_rows:
+                        wx_df = pd.DataFrame(wx_rows)
+                        fig_wx = go.Figure()
+                        fig_wx.add_trace(
+                            go.Bar(
+                                x=wx_df["station"],
+                                y=wx_df["ambient_c"],
+                                name="Live Ambient (°C)",
+                                marker_color="#38BDF8",
+                                text=wx_df["ambient_c"].apply(lambda v: f"{v:.1f}"),
+                                textposition="outside",
+                                customdata=wx_df[["humidity_pct", "wind_kmh"]],
+                                hovertemplate=(
+                                    "<b>%{x}</b><br>Ambient: %{y:.1f} °C<br>"
+                                    "Humidity: %{customdata[0]:.0f}%<br>Wind: %{customdata[1]:.1f} km/h<extra></extra>"
+                                ),
+                            )
+                        )
+                        if wx_df["peak_oil_c"].notna().any():
+                            fig_wx.add_trace(
+                                go.Bar(
+                                    x=wx_df["station"],
+                                    y=wx_df["peak_oil_c"],
+                                    name="Peak Top-Oil (°C)",
+                                    marker_color="#EA580C",
+                                    text=wx_df["peak_oil_c"].apply(lambda v: f"{v:.1f}" if pd.notna(v) else ""),
+                                    textposition="outside",
+                                )
+                            )
+                        fig_wx.add_hline(y=85.0, line_dash="dash", line_color="#DC2626", annotation_text="85 C Limit")
+                        fig_wx.update_layout(barmode="group")
+                        apply_isa101_chart_layout(
+                            fig_wx,
+                            xaxis_title="Bengaluru Substation (OSM GPS)",
+                            yaxis_title="Temperature (°C)",
+                            height=280,
+                        )
+                        st.plotly_chart(fig_wx, width="stretch", config=PLOTLY_CONFIG)
+                    else:
+                        st.info("No per-substation weather points available yet.")
+                else:
+                    st.info("Click Sync Live Feeds to fetch live Open-Meteo Bengaluru substation temperatures.")
 
     st.space("small")
 
     # Ranked Risk Leaderboard Table
     with st.container(border=True):
-        l_hdr, l_sw = st.columns([3, 1.5])
+        l_hdr, l_sw, l_dl = st.columns([2.6, 1.4, 0.8])
         with l_hdr:
             render_panel_header("RANKED ASSET RISK LEADERBOARD", f"SORTED DESC // {len(ordered_risk)} ROWS")
         board_view = l_sw.radio(
@@ -394,6 +581,7 @@ def render_tab_l1_overview(
             tbl = ordered_risk[
                 [
                     "asset_id",
+                    "asset_name",
                     "asset_type",
                     "zone_type",
                     "substation_id",
@@ -406,12 +594,20 @@ def render_tab_l1_overview(
             ].copy()
             tbl["asset_type"] = tbl["asset_type"].str.title()
             tbl["zone_type"] = tbl["zone_type"].str.title()
+            l_dl.download_button(
+                "Export CSV",
+                data=tbl.to_csv(index=False).encode("utf-8"),
+                file_name="grid_risk_leaderboard.csv",
+                mime="text/csv",
+                width="stretch",
+            )
             st.dataframe(
                 tbl,
                 width="stretch",
                 hide_index=True,
                 column_config={
                     "asset_id": st.column_config.TextColumn("Asset ID", width="medium"),
+                    "asset_name": st.column_config.TextColumn("Station / Asset Name", width="medium"),
                     "asset_type": st.column_config.TextColumn("Type", width="small"),
                     "zone_type": st.column_config.TextColumn("Zone", width="small"),
                     "substation_id": st.column_config.TextColumn("Substation", width="small"),
@@ -441,6 +637,13 @@ def render_tab_l1_overview(
                     "peak_load_pct",
                 ]
             ]
+            l_dl.download_button(
+                "Export CSV",
+                data=ftbl.to_csv(index=False).encode("utf-8"),
+                file_name="grid_feeder_rollup.csv",
+                mime="text/csv",
+                width="stretch",
+            )
             st.dataframe(
                 ftbl,
                 width="stretch",
@@ -469,8 +672,9 @@ def render_tab_l2_diagnostics(
     settings: GridSettings,
     ordered_risk: Any,
     window_minutes: int,
+    provenance: dict[str, Any] | None = None,
 ) -> None:
-    """Render L2 // FEEDER & ASSET DIAGNOSTICS: faceplate, risk breakdown, synchronized charts."""
+    """Render L2 // FEEDER & ASSET DIAGNOSTICS: faceplate, lineage, risk breakdown, synchronized charts."""
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
     import streamlit as st
@@ -479,8 +683,7 @@ def render_tab_l2_diagnostics(
     asset_options = ordered_risk["asset_id"].tolist()
     asset_labels = {
         row["asset_id"]: (
-            f"{row['risk_badge']}  |  {row['asset_id']}  |  Score {row['risk_score']:.1f}  "
-            f"({row['asset_type'].title()} / {row['zone_type'].title()})"
+            f"{row['risk_badge']}  |  {row['asset_id']}  |  {row['asset_name'][:32]}  |  Score {row['risk_score']:.1f}"
         )
         for _, row in ordered_risk.iterrows()
     }
@@ -500,6 +703,7 @@ def render_tab_l2_diagnostics(
     with st.container(border=True):
         render_panel_header(f"EQUIPMENT FACEPLATE // {asset_info['asset_id']}", str(asset_info["asset_name"]))
         render_equipment_faceplate(asset_info)
+        render_asset_lineage_strip(asset_info, provenance=provenance)
 
     st.space("small")
 
@@ -720,6 +924,50 @@ def render_tab_l2_diagnostics(
         fig_pq.update_yaxes(title_text="Power Factor", range=[0.5, 1.05], secondary_y=True, showgrid=False)
         st.plotly_chart(fig_pq, width="stretch", config=PLOTLY_CONFIG)
 
+    if tdf["frequency_hz"].notna().any():
+        st.space("small")
+        with st.container(border=True):
+            fh_col, fd_col = st.columns([4.2, 1.0])
+            with fh_col:
+                render_panel_header(
+                    "GRID FREQUENCY STABILITY VS. IEGC BAND (49.90 - 50.05 HZ)",
+                    f"NOMINAL {settings.nominal_frequency_hz:.1f} HZ // {selected_asset}",
+                )
+            fd_col.download_button(
+                "Export Telemetry CSV",
+                data=tdf.to_csv(index=False).encode("utf-8"),
+                file_name=f"{selected_asset}_telemetry.csv",
+                mime="text/csv",
+                width="stretch",
+            )
+            freq_df = tdf.dropna(subset=["frequency_hz"]).copy()
+            fig_freq = go.Figure()
+            fig_freq.add_trace(
+                go.Scatter(
+                    x=freq_df["timestamp"],
+                    y=freq_df["frequency_hz"],
+                    mode="lines",
+                    name="Grid Frequency (Hz)",
+                    line=dict(color="#10B981", width=2.0),
+                )
+            )
+            fig_freq.add_hrect(
+                y0=49.90,
+                y1=50.05,
+                fillcolor="rgba(16, 185, 129, 0.10)",
+                line_width=0,
+            )
+            fig_freq.add_hline(y=49.90, line_dash="dot", line_color="#CA8A04", annotation_text="49.90 Hz Low Band")
+            fig_freq.add_hline(y=50.05, line_dash="dot", line_color="#CA8A04", annotation_text="50.05 Hz High Band")
+            apply_isa101_chart_layout(
+                fig_freq,
+                yaxis_title="Frequency (Hz)",
+                height=240,
+                x_range=x_range,
+                show_legend=False,
+            )
+            st.plotly_chart(fig_freq, width="stretch", config=PLOTLY_CONFIG)
+
 
 def render_tab_l3_alarms(
     *,
@@ -857,7 +1105,7 @@ def render_tab_l3_alarms(
             )
             if active_ids:
                 chosen_inc = st.selectbox("Select Active Incident", options=active_ids)
-                rb1, rb2, rb3 = st.columns(3)
+                rb1, rb2, rb3, rb4 = st.columns(4)
                 if rb1.button("Acknowledge", key="btn_l3_ack", width="stretch"):
                     ok = acknowledge_incident(db, chosen_inc, operator_name, settings)
                     st.session_state["l3_action_feedback"] = {
@@ -897,6 +1145,17 @@ def render_tab_l3_alarms(
                             f"ESCALATED [T2] {chosen_inc} by {operator_name} -- Control Room Manager alerted."
                             if ok
                             else f"NO CHANGE -- {chosen_inc} is already escalated or resolved."
+                        ),
+                    }
+                    _rerun_control_room()
+                if rb4.button("Run Verifier", key="btn_l3_verify", width="stretch"):
+                    vres = verify_active_incidents(db, settings=settings)
+                    st.session_state["l3_action_feedback"] = {
+                        "tone": "watch" if vres["escalated_count"] > 0 else "ok",
+                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "message": (
+                            f"VERIFIER COMPLETE -- checked={vres['checked_active']}, "
+                            f"auto_resolved={vres['auto_resolved_count']}, escalated={vres['escalated_count']}."
                         ),
                     }
                     _rerun_control_room()
@@ -1093,4 +1352,21 @@ def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
             st.info(
                 "Benchmark report not found. Generate it with: "
                 "python -m scripts.benchmarks.benchmark_ingest_agg"
+            )
+
+    if not stats["is_live_collstats"]:
+        st.space("small")
+        with st.expander("Upgrade to 24/7 Persistent Cloud Storage (Free MongoDB Atlas M0)", expanded=False):
+            st.markdown(
+                """
+This deployment already ingests **live KPTCL SLDC Karnataka grid telemetry**, **live Open-Meteo Bengaluru weather**, and **real OSM KPTCL/BESCOM substations**. To persist historical Time Series buckets across restarts with native MongoDB `$setWindowFields`, `$graphLookup`, and Change Streams for free:
+
+1. Create a free **M0 Sandbox cluster** on MongoDB Atlas and allow network access (`0.0.0.0/0`).
+2. In Streamlit Community Cloud, open **App Settings -> Secrets** and configure `MONGODB_URI` (see `.env.example` for the Atlas SRV format):
+   ```toml
+   MONGODB_URI = "<your-mongodb-atlas-srv-uri>"
+   MONGODB_DB = "grid_risk_engine"
+   ```
+3. Restart the app and select **Live MongoDB** in the sidebar.
+"""
             )

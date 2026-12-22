@@ -44,6 +44,7 @@ from src.ui.data import (
     load_external_provenance,
     reset_demo_state,
     send_test_ntfy_alert,
+    sync_live_grid_feeds_now,
     trigger_risk_pipeline_safe,
 )
 from src.ui.styles import (
@@ -83,6 +84,7 @@ __all__ = [
     "render_streamlit_app",
     "reset_demo_state",
     "send_test_ntfy_alert",
+    "sync_live_grid_feeds_now",
     "trigger_risk_pipeline_safe",
 ]
 
@@ -193,6 +195,7 @@ def render_streamlit_app() -> None:
     _sync_streamlit_secrets_to_env(st)
     settings = GridSettings()
     force_demo = os.environ.get("GRID_UI_DEMO_ONLY", "").strip().lower() in {"1", "true", "yes"}
+    force_offline = os.environ.get("GRID_UI_OFFLINE_ONLY", "").strip().lower() in {"1", "true", "yes"}
     live_reachable, live_error = _probe_mongodb_cached(st, settings, force_demo=force_demo)
 
     # Sidebar — Brand Lockup & Session Settings
@@ -204,7 +207,22 @@ def render_streamlit_app() -> None:
             options=["Live MongoDB", "In-Memory Demo"],
             index=0 if (live_reachable and not force_demo) else 1,
         )
-        render_sidebar_brand(brand_slot, source_mode=source_mode, live_reachable=live_reachable)
+        live_feeds_enabled = st.toggle(
+            "Live External Feeds (KPTCL + Weather)",
+            value=not force_offline,
+            help="Poll live Karnataka KPTCL SLDC demand/frequency/ESCOMs and Open-Meteo Bengaluru substation weather.",
+        )
+        use_real_osm = st.toggle(
+            "Real Bengaluru OSM Substations",
+            value=True,
+            help="Anchor grid hierarchy to real KPTCL/BESCOM substation GPS coordinates from OpenStreetMap.",
+        )
+        render_sidebar_brand(
+            brand_slot,
+            source_mode=source_mode,
+            live_reachable=live_reachable,
+            live_feeds_active=live_feeds_enabled,
+        )
         fault_profile: FaultProfile = st.selectbox(
             "Simulation Fault Profile",
             options=["mixed_stress", "extreme_storm", "normal"],
@@ -214,8 +232,8 @@ def render_streamlit_app() -> None:
         auto_refresh = st.toggle("Live Auto-Refresh", value=False)
         refresh_interval_s = st.select_slider(
             "Polling Interval (s)",
-            options=[3, 5, 10, 15],
-            value=5,
+            options=[5, 10, 15, 30],
+            value=10,
             disabled=not auto_refresh,
         )
 
@@ -231,9 +249,20 @@ def render_streamlit_app() -> None:
         return
 
     if source_mode == "In-Memory Demo":
-        cache_key = f"demo_db_{fault_profile}"
+        cache_key = f"demo_db_{fault_profile}_osm{int(use_real_osm)}_live{int(live_feeds_enabled)}"
         if cache_key not in st.session_state:
-            demo_db, _ = build_demo_database(fault_profile=fault_profile, settings=settings)
+            spinner_txt = (
+                "Initializing Bengaluru OSM grid & polling live KPTCL SLDC + Open-Meteo weather..."
+                if live_feeds_enabled
+                else "Initializing Bengaluru in-memory digital twin..."
+            )
+            with st.spinner(spinner_txt):
+                demo_db, _ = build_demo_database(
+                    fault_profile=fault_profile,
+                    settings=settings,
+                    use_real_osm=use_real_osm,
+                    use_live_feeds=live_feeds_enabled,
+                )
             st.session_state[cache_key] = demo_db
         db = st.session_state[cache_key]
     else:
@@ -246,6 +275,22 @@ def render_streamlit_app() -> None:
         st.space("small")
         st.markdown('<div class="adms-section-hdr">PIPELINE &amp; BASELINE</div>', unsafe_allow_html=True)
         window_minutes = st.slider("Risk Lookback Window (min)", min_value=30, max_value=240, value=90, step=15)
+        if st.button(
+            "Sync Live Feeds (KPTCL + Weather)",
+            key="btn_sidebar_sync_live",
+            disabled=not can_trigger,
+            width="stretch",
+        ):
+            with st.spinner("Polling KPTCL SLDC + Open-Meteo Bengaluru weather..."):
+                sres = sync_live_grid_feeds_now(db, settings, offline_only=not live_feeds_enabled)
+            if sres.get("ok"):
+                sd_txt = f"{sres['state_demand_mw']:,.0f} MW" if sres.get("state_demand_mw") is not None else "n/a"
+                f_txt = f"{sres['grid_freq_hz']:.2f} Hz" if sres.get("grid_freq_hz") is not None else "n/a"
+                st.success(f"Synced [{sres['feed_status']}]: {sd_txt} | {f_txt}")
+                st.rerun()
+            else:
+                st.error(sres.get("error", "Live feed sync failed."))
+
         if st.button("Run Risk Pipeline", type="primary", disabled=not can_trigger, width="stretch"):
             with st.spinner("Executing MongoDB risk assessment pipeline..."):
                 outcome = trigger_risk_pipeline_safe(
@@ -302,7 +347,13 @@ def render_streamlit_app() -> None:
             if st.button("Reset Demo Baseline", disabled=(not can_trigger) or (not confirm_reset), width="stretch"):
                 with st.spinner("Resetting control room to clean baseline..."):
                     res = reset_demo_state(
-                        db, settings, fault_profile="normal", duration_minutes=30, updated_by=operator_name
+                        db,
+                        settings,
+                        fault_profile="normal",
+                        duration_minutes=30,
+                        updated_by=operator_name,
+                        use_real_osm=use_real_osm,
+                        use_live_feeds=live_feeds_enabled,
                     )
                 st.success(
                     f"Baseline restored: cleared {res['incidents_cleared']} incidents and "
@@ -346,6 +397,13 @@ def render_streamlit_app() -> None:
 
     @st.fragment(run_every=run_every)
     def _render_live_control_room_body() -> None:
+        if auto_refresh and can_trigger:
+            now_mono = datetime.now(timezone.utc).timestamp()
+            last_tick = float(st.session_state.get("_last_auto_tick_ts", 0.0))
+            if (now_mono - last_tick) >= max(4.0, float(refresh_interval_s) - 0.5):
+                sync_live_grid_feeds_now(db, settings, offline_only=not live_feeds_enabled)
+                st.session_state["_last_auto_tick_ts"] = now_mono
+
         frames = _load_dashboard_frames(db, settings, zone_type=None)
         risk_df = frames["risk_df"]
         incidents_df = frames["incidents_df"]
@@ -377,14 +435,15 @@ def render_streamlit_app() -> None:
             if latest_ts
             else datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         )
+        provenance = load_external_provenance(db, settings)
 
         render_adms_header(
             kpis=kpis,
             operator_name=operator_name,
             sync_utc_str=sync_utc_str,
             source_mode=source_mode,
+            feed_status=str(provenance.get("feed_status", "")),
         )
-        provenance = load_external_provenance(db, settings)
 
         tab_l1, tab_l2, tab_l3, tab_l4 = st.tabs(
             [
@@ -406,6 +465,7 @@ def render_streamlit_app() -> None:
                 operator_name=operator_name,
                 source_mode=source_mode,
                 can_trigger=can_trigger,
+                live_feeds_enabled=live_feeds_enabled,
             )
         with tab_l2:
             render_tab_l2_diagnostics(
@@ -413,6 +473,7 @@ def render_streamlit_app() -> None:
                 settings=settings,
                 ordered_risk=ordered_risk,
                 window_minutes=window_minutes,
+                provenance=provenance,
             )
         with tab_l3:
             render_tab_l3_alarms(
