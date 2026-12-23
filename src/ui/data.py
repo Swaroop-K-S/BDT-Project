@@ -24,12 +24,14 @@ from src.alerts.notifiers import NtfyNotifier
 from src.config import GridSettings
 from src.db.collections import initialize_collections
 from src.db.connection import (
+    get_database,
     get_external_feeds_collection,
     get_incidents_collection,
     get_risk_snapshots_collection,
     get_telemetry_collection,
     get_topology_collection,
 )
+from src.db.mirrored_store import MirroredDatabase
 from src.ingest.live_grid_feeds import (
     KptclSldcCollector,
     OpenMeteoWeatherCollector,
@@ -53,6 +55,7 @@ logger = get_logger(__name__)
 
 KPTCL_POLL_INTERVAL_SECONDS = 60.0
 OPEN_METEO_POLL_INTERVAL_SECONDS = 900.0
+UNIFIED_STORAGE_MODE = "Unified (Atlas + RAM Backup)"
 
 
 def create_live_feed_collectors(*, offline_only: bool = False) -> tuple[KptclSldcCollector, OpenMeteoWeatherCollector]:
@@ -67,6 +70,40 @@ def create_live_feed_collectors(*, offline_only: bool = False) -> tuple[KptclSld
             offline_only=offline_only,
         ),
     )
+
+
+def create_unified_mirrored_database(
+    settings: GridSettings,
+    *,
+    live_reachable: bool,
+    fault_profile: FaultProfile = "mixed_stress",
+    use_real_osm: bool = True,
+    use_live_feeds: bool = True,
+    kptcl_collector: KptclSldcCollector | None = None,
+    weather_collector: OpenMeteoWeatherCollector | None = None,
+) -> MirroredDatabase:
+    """Create a single unified MirroredDatabase combining MongoDB Atlas Primary + In-Memory Hot Backup.
+
+    When ``live_reachable=True``, attaches live MongoDB as primary, creates an in-memory ``mongomock``
+    hot mirror, and hydrates the mirror from existing primary documents so both stay in sync.
+    When ``live_reachable=False``, boots the in-memory hot backup immediately so the UI stays 100% online.
+    """
+    if live_reachable:
+        primary_db = get_database(settings)
+        unified = MirroredDatabase(primary_db=primary_db, db_name=settings.mongodb_db)
+        unified.hydrate_mirror_from_primary(settings)
+        return unified
+
+    demo_db, _ = build_demo_database(
+        fault_profile=fault_profile,
+        settings=settings,
+        use_real_osm=use_real_osm,
+        use_live_feeds=use_live_feeds,
+        kptcl_collector=kptcl_collector,
+        weather_collector=weather_collector,
+    )
+    return MirroredDatabase(primary_db=None, mirror_db=demo_db, db_name=settings.mongodb_db)
+
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _TIER_TO_LEVEL: dict[str, str] = {
@@ -83,8 +120,8 @@ def is_mongodb_uri_configured(settings: GridSettings) -> bool:
 
 
 def can_trigger_live_actions(source_mode: str, live_reachable: bool) -> bool:
-    """Enable dispatch controls whenever Demo Mode or a live MongoDB connection is active."""
-    return source_mode == "In-Memory Demo" or bool(live_reachable)
+    """Enable dispatch controls for Unified Dual-Write, Demo Mode, or a live MongoDB connection."""
+    return source_mode in {"In-Memory Demo", UNIFIED_STORAGE_MODE} or bool(live_reachable)
 
 
 def get_cold_start_status(db: Any, settings: GridSettings) -> dict[str, Any]:

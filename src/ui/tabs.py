@@ -299,22 +299,33 @@ def render_tab_l1_overview(
         with st.container(border=True):
             render_panel_header(
                 "GEOSPATIAL SUBSTATION & FEEDER RISK MAP",
-                f"BENGALURU GRID // {len(filtered_risk)} ASSETS + TOPOLOGY LINKS",
+                f"BENGALURU // {len(filtered_risk)} ASSETS + LINKS",
             )
             map_df = filtered_risk.dropna(subset=["lat", "lon"]).copy()
             if not map_df.empty:
-                map_df["marker_size"] = map_df["risk_score"].clip(lower=12.0)
+                map_df["marker_size"] = map_df["risk_score"].clip(lower=14.0)
+                if "asset_type" in map_df.columns:
+                    map_df.loc[map_df["asset_type"] == "substation", "marker_size"] = (
+                        map_df.loc[map_df["asset_type"] == "substation", "marker_size"].clip(lower=24.0)
+                    )
                 map_df["priority_tag"] = map_df["risk_badge"]
                 map_df["oil_display"] = map_df["max_oil_temp_c"].apply(
                     lambda v: f"{v:.1f} C" if pd.notna(v) else "N/A"
                 )
+                map_colors = {
+                    "CRITICAL": "#EF4444",
+                    "HIGH": "#F97316",
+                    "WATCH": "#EAB308",
+                    "NORMAL": "#38BDF8",
+                }
                 fig_map = px.scatter_map(
                     map_df,
                     lat="lat",
                     lon="lon",
                     color="risk_level",
                     size="marker_size",
-                    size_max=20,
+                    size_max=22,
+                    opacity=0.92,
                     hover_name="asset_id",
                     hover_data={
                         "asset_name": True,
@@ -341,14 +352,14 @@ def render_tab_l1_overview(
                         "risk_score": "Risk Score",
                         "risk_level": "State",
                     },
-                    color_discrete_map=RISK_LEVEL_COLORS,
+                    color_discrete_map=map_colors,
                     category_orders={"risk_level": list(RISK_LEVEL_ORDER)},
                     map_style="carto-darkmatter",
                     center={"lat": float(map_df["lat"].mean()), "lon": float(map_df["lon"].mean())},
-                    zoom=10.7,
+                    zoom=10.6,
                 )
 
-                # Overlay subtle hierarchical feeder-to-substation network links
+                # Overlay clear hierarchical feeder-to-substation network links
                 coord_lookup = {
                     str(r["asset_id"]): (float(r["lat"]), float(r["lon"]))
                     for _, r in map_df.iterrows()
@@ -377,7 +388,7 @@ def render_tab_l1_overview(
                         lat=edge_lats,
                         lon=edge_lons,
                         mode="lines",
-                        line=dict(width=1.2, color="rgba(56, 189, 248, 0.28)"),
+                        line=dict(width=1.8, color="rgba(56, 189, 248, 0.45)"),
                         name="Feeder Links",
                         hoverinfo="skip",
                         showlegend=False,
@@ -408,7 +419,7 @@ def render_tab_l1_overview(
 
     with col_zone:
         with st.container(border=True):
-            render_panel_header("ZONE LOAD & RISK DISTRIBUTION", "SCORE (0-100) / UTIL (%)")
+            render_panel_header("ZONE LOAD & RISK DISTRIBUTION", "SCORE & UTIL %")
             zonal = (
                 filtered_risk.groupby("zone_type", as_index=False)
                 .agg(
@@ -426,8 +437,10 @@ def render_tab_l1_overview(
                     y=zonal["mean_risk"].round(1),
                     name="Mean Risk",
                     marker_color="#64748B",
-                    text=zonal["mean_risk"].round(1),
+                    text=zonal["mean_risk"].apply(lambda v: f"{v:.1f}"),
                     textposition="outside",
+                    textfont=dict(size=10),
+                    cliponaxis=False,
                 )
             )
             fig_zone.add_trace(
@@ -436,8 +449,10 @@ def render_tab_l1_overview(
                     y=zonal["max_risk"].round(1),
                     name="Peak Risk",
                     marker_color="#EA580C",
-                    text=zonal["max_risk"].round(1),
+                    text=zonal["max_risk"].apply(lambda v: f"{v:.1f}"),
                     textposition="outside",
+                    textfont=dict(size=10),
+                    cliponaxis=False,
                 )
             )
             fig_zone.add_trace(
@@ -446,19 +461,37 @@ def render_tab_l1_overview(
                     y=zonal["peak_load"].round(1),
                     name="Peak Load %",
                     marker_color="#38BDF8",
-                    text=zonal["peak_load"].round(1),
+                    text=zonal["peak_load"].apply(lambda v: f"{v:.0f}%"),
                     textposition="outside",
+                    textfont=dict(size=10),
+                    cliponaxis=False,
                 )
             )
-            fig_zone.add_hline(y=85, line_dash="dot", line_color="#CA8A04", annotation_text="85% Warn")
-            fig_zone.add_hline(y=80, line_dash="dash", line_color="#DC2626", annotation_text="P1 Critical (80)")
-            fig_zone.update_layout(barmode="group")
+            max_z = max(100.0, float(zonal["peak_load"].max()) if not zonal.empty else 100.0)
+            fig_zone.add_hline(
+                y=85,
+                line_dash="dot",
+                line_color="#CA8A04",
+                annotation_text="85% Warn",
+                annotation_position="top left",
+                annotation_font=dict(size=10, color="#FDE047"),
+            )
+            fig_zone.add_hline(
+                y=80,
+                line_dash="dash",
+                line_color="#DC2626",
+                annotation_text="P1 Crit (80)",
+                annotation_position="bottom right",
+                annotation_font=dict(size=10, color="#FCA5A5"),
+            )
+            fig_zone.update_layout(barmode="group", bargap=0.26, bargroupgap=0.14)
             apply_isa101_chart_layout(
                 fig_zone,
                 xaxis_title="Distribution Zone",
                 yaxis_title="Score / Utilization (%)",
                 height=390,
             )
+            fig_zone.update_yaxes(range=[0, max(108.0, max_z * 1.15)])
             st.plotly_chart(fig_zone, width="stretch", config=PLOTLY_CONFIG)
 
     # Live Karnataka 5-ESCOM Load Breakdown & Bengaluru Substation Micro-Weather Row
@@ -474,7 +507,7 @@ def render_tab_l1_overview(
                 pav_txt = (
                     f"PAVAGADA SOLAR: {provenance['pavagada_solar_mw']:,.0f} MW"
                     if provenance.get("pavagada_solar_mw") is not None
-                    else f"KPTCL SLDC // {str(provenance.get('kptcl_status', 'CACHED')).upper()}"
+                    else f"KPTCL // {str(provenance.get('kptcl_status', 'CACHED')).upper()}"
                 )
                 render_panel_header("KARNATAKA 5-ESCOM LIVE LOAD BREAKDOWN", pav_txt)
                 if escoms:
@@ -492,28 +525,28 @@ def render_tab_l1_overview(
                             marker_color=es_colors,
                             text=es_text,
                             textposition="outside",
+                            textfont=dict(size=10),
+                            cliponaxis=False,
                         )
                     )
                     max_es = max(es_vals) if es_vals else 1000.0
-                    fig_es.update_layout(xaxis_range=[0, max_es * 1.32])
                     apply_isa101_chart_layout(
                         fig_es,
                         xaxis_title="Active Utility Load (MW) -- BESCOM Highlighted",
                         yaxis_title="",
-                        height=280,
+                        height=285,
                         show_legend=False,
                     )
+                    fig_es.update_xaxes(range=[0, max_es * 1.46])
+                    fig_es.update_layout(margin=dict(l=12, r=28, t=14, b=40))
                     st.plotly_chart(fig_es, width="stretch", config=PLOTLY_CONFIG)
                 else:
                     st.info("Click Sync Live Feeds to load KPTCL SLDC 5-ESCOM live utility loads.")
 
         with col_wx:
             with st.container(border=True):
-                wx_meta = (
-                    f"OPEN-METEO // {str(provenance.get('weather_status', 'CACHED')).upper()} "
-                    f"({len(wx_by_sub)} STATIONS)"
-                )
-                render_panel_header("BENGALURU SUBSTATION WEATHER VS. THERMAL LOAD", wx_meta)
+                wx_meta = f"OPEN-METEO // {str(provenance.get('weather_status', 'CACHED')).upper()} ({len(wx_by_sub)} STNS)"
+                render_panel_header("BENGALURU SUBSTATION WEATHER VS. THERMAL", wx_meta)
                 if wx_by_sub:
                     sub_oil_peak = (
                         filtered_risk.dropna(subset=["max_oil_temp_c"])
@@ -550,6 +583,8 @@ def render_tab_l1_overview(
                                 marker_color="#38BDF8",
                                 text=wx_df["ambient_c"].apply(lambda v: f"{v:.1f}"),
                                 textposition="outside",
+                                textfont=dict(size=10),
+                                cliponaxis=False,
                                 customdata=wx_df[["humidity_pct", "wind_kmh"]],
                                 hovertemplate=(
                                     "<b>%{x}</b><br>Ambient: %{y:.1f} °C<br>"
@@ -566,16 +601,26 @@ def render_tab_l1_overview(
                                     marker_color="#EA580C",
                                     text=wx_df["peak_oil_c"].apply(lambda v: f"{v:.1f}" if pd.notna(v) else ""),
                                     textposition="outside",
+                                    textfont=dict(size=10),
+                                    cliponaxis=False,
                                 )
                             )
-                        fig_wx.add_hline(y=85.0, line_dash="dash", line_color="#DC2626", annotation_text="85 C Limit")
-                        fig_wx.update_layout(barmode="group")
+                        fig_wx.add_hline(
+                            y=85.0,
+                            line_dash="dash",
+                            line_color="#DC2626",
+                            annotation_text="85 C Limit",
+                            annotation_position="top right",
+                            annotation_font=dict(size=10, color="#FCA5A5"),
+                        )
+                        fig_wx.update_layout(barmode="group", bargap=0.22, bargroupgap=0.10)
                         apply_isa101_chart_layout(
                             fig_wx,
                             xaxis_title="Bengaluru Substation (OSM GPS)",
                             yaxis_title="Temperature (°C)",
-                            height=280,
+                            height=285,
                         )
+                        fig_wx.update_yaxes(range=[0, 102])
                         st.plotly_chart(fig_wx, width="stretch", config=PLOTLY_CONFIG)
                     else:
                         st.info("No per-substation weather points available yet.")
@@ -587,8 +632,8 @@ def render_tab_l1_overview(
             st.space("small")
             with st.container(border=True):
                 render_panel_header(
-                    "LIVE KPTCL SLDC UPSTREAM TREND (AUTHENTIC 60S POLLS)",
-                    f"{len(kptcl_hist)} GENUINE POLLS RECORDED // NO SYNTHETIC INTERPOLATION",
+                    "LIVE KPTCL SLDC UPSTREAM TREND (60S POLLS)",
+                    f"{len(kptcl_hist)} GENUINE POLLS // AUTHENTIC CADENCE",
                 )
                 fig_kh = make_subplots(specs=[[{"secondary_y": True}]])
                 if kptcl_hist["state_demand_mw"].notna().any():
@@ -598,8 +643,10 @@ def render_tab_l1_overview(
                             y=kptcl_hist["state_demand_mw"],
                             mode="lines+markers",
                             name="Karnataka Demand (MW)",
-                            line=dict(color="#38BDF8", width=2.0),
+                            line=dict(color="#38BDF8", width=2.2),
                             marker=dict(size=6),
+                            fill="tozeroy",
+                            fillcolor="rgba(56, 189, 248, 0.06)",
                         ),
                         secondary_y=False,
                     )
@@ -622,14 +669,27 @@ def render_tab_l1_overview(
                             y=kptcl_hist["grid_freq_hz"],
                             mode="lines+markers",
                             name="Grid Frequency (Hz)",
-                            line=dict(color="#10B981", width=1.8, dash="dot"),
+                            line=dict(color="#10B981", width=1.9, dash="dot"),
                             marker=dict(size=5),
                         ),
                         secondary_y=True,
                     )
-                apply_isa101_chart_layout(fig_kh, yaxis_title="Utility Load (MW)", height=235)
+                    fig_kh.add_hrect(
+                        y0=49.90,
+                        y1=50.05,
+                        fillcolor="rgba(16, 185, 129, 0.07)",
+                        line_width=0,
+                        secondary_y=True,
+                    )
+                apply_isa101_chart_layout(fig_kh, yaxis_title="Utility Load (MW)", height=245)
                 fig_kh.update_yaxes(title_text="Utility Load (MW)", secondary_y=False, gridcolor="#1E293B")
-                fig_kh.update_yaxes(title_text="Frequency (Hz)", secondary_y=True, showgrid=False)
+                fig_kh.update_yaxes(
+                    title_text="Frequency (Hz)",
+                    range=[49.85, 50.15],
+                    dtick=0.05,
+                    secondary_y=True,
+                    showgrid=False,
+                )
                 st.plotly_chart(fig_kh, width="stretch", config=PLOTLY_CONFIG)
         else:
             st.caption(
@@ -656,15 +716,15 @@ def render_tab_l1_overview(
                 [
                     "asset_id",
                     "asset_name",
-                    "asset_type",
                     "zone_type",
-                    "substation_id",
                     "risk_badge",
                     "risk_score",
                     "cascading_risk_score",
                     "max_utilization_pct",
                     "max_oil_temp_c",
                     "breaker_trips",
+                    "substation_id",
+                    "asset_type",
                 ]
             ].copy()
             tbl["asset_type"] = tbl["asset_type"].str.title()
@@ -681,23 +741,23 @@ def render_tab_l1_overview(
                 width="stretch",
                 hide_index=True,
                 column_config={
-                    "asset_id": st.column_config.TextColumn("Asset ID", width="medium"),
-                    "asset_name": st.column_config.TextColumn("Station / Asset Name", width="medium"),
-                    "asset_type": st.column_config.TextColumn("Type", width="small"),
+                    "asset_id": st.column_config.TextColumn("Asset ID", width="small"),
+                    "asset_name": st.column_config.TextColumn("Station / Asset", width="medium"),
                     "zone_type": st.column_config.TextColumn("Zone", width="small"),
-                    "substation_id": st.column_config.TextColumn("Substation", width="small"),
-                    "risk_badge": st.column_config.TextColumn("Priority", width="medium"),
+                    "risk_badge": st.column_config.TextColumn("Priority", width="small"),
                     "risk_score": st.column_config.ProgressColumn(
-                        "Local Risk", min_value=0.0, max_value=100.0, format="%.1f"
+                        "Local Risk", min_value=0.0, max_value=100.0, format="%.1f", width="small"
                     ),
                     "cascading_risk_score": st.column_config.ProgressColumn(
-                        "Cascading Risk", min_value=0.0, max_value=100.0, format="%.1f"
+                        "Cascading", min_value=0.0, max_value=100.0, format="%.1f", width="small"
                     ),
                     "max_utilization_pct": st.column_config.ProgressColumn(
-                        "Peak Load %", min_value=0.0, max_value=150.0, format="%.1f%%"
+                        "Load %", min_value=0.0, max_value=150.0, format="%.1f%%", width="small"
                     ),
-                    "max_oil_temp_c": st.column_config.NumberColumn("Oil Temp (°C)", format="%.1f"),
-                    "breaker_trips": st.column_config.NumberColumn("Trips", format="%d"),
+                    "max_oil_temp_c": st.column_config.NumberColumn("Oil (°C)", format="%.1f", width="small"),
+                    "breaker_trips": st.column_config.NumberColumn("Trips", format="%d", width="small"),
+                    "substation_id": st.column_config.TextColumn("Substation", width="small"),
+                    "asset_type": st.column_config.TextColumn("Type", width="small"),
                 },
             )
         else:
@@ -730,15 +790,15 @@ def render_tab_l1_overview(
                     "feeder_id": st.column_config.TextColumn("Feeder ID", width="medium"),
                     "substation_id": st.column_config.TextColumn("Substation", width="small"),
                     "zone_type": st.column_config.TextColumn("Zone", width="small"),
-                    "risk_badge": st.column_config.TextColumn("Priority", width="medium"),
-                    "assets": st.column_config.NumberColumn("Assets", format="%d"),
-                    "critical_assets": st.column_config.NumberColumn("P1 Crit", format="%d"),
-                    "high_assets": st.column_config.NumberColumn("P2 High", format="%d"),
+                    "risk_badge": st.column_config.TextColumn("Priority", width="small"),
+                    "assets": st.column_config.NumberColumn("Assets", format="%d", width="small"),
+                    "critical_assets": st.column_config.NumberColumn("P1 Crit", format="%d", width="small"),
+                    "high_assets": st.column_config.NumberColumn("P2 High", format="%d", width="small"),
                     "max_risk_score": st.column_config.ProgressColumn(
-                        "Risk Score", min_value=0.0, max_value=100.0, format="%.1f"
+                        "Risk Score", min_value=0.0, max_value=100.0, format="%.1f", width="small"
                     ),
                     "peak_load_pct": st.column_config.ProgressColumn(
-                        "Peak Load %", min_value=0.0, max_value=150.0, format="%.1f%%"
+                        "Peak Load %", min_value=0.0, max_value=150.0, format="%.1f%%", width="small"
                     ),
                 },
             )
@@ -761,7 +821,7 @@ def render_tab_l2_diagnostics(
     asset_options = ordered_risk["asset_id"].tolist()
     asset_labels = {
         row["asset_id"]: (
-            f"{row['risk_badge']}  |  {row['asset_id']}  |  {row['asset_name'][:32]}  |  Score {row['risk_score']:.1f}"
+            f"{row['risk_badge']}  |  {row['asset_id']}  |  {str(row['asset_name'])}  |  Score {row['risk_score']:.1f}"
         )
         for _, row in ordered_risk.iterrows()
     }
@@ -786,7 +846,7 @@ def render_tab_l2_diagnostics(
     st.space("small")
 
     lvl = str(asset_info["risk_level"])
-    bd_col, dir_col = st.columns([1.35, 1.0])
+    bd_col, dir_col = st.columns([1.3, 1.0])
     with bd_col:
         with st.container(border=True):
             render_panel_header("EXPLAINABLE RISK SUB-SCORE BREAKDOWN", "SCALE 0-100")
@@ -797,7 +857,7 @@ def render_tab_l2_diagnostics(
                 float(asset_info["load_subscore"]),
             ]
             sub_colors = [
-                "#DC2626" if v >= 80 else "#EA580C" if v >= 65 else "#CA8A04" if v >= 40 else "#64748B"
+                "#DC2626" if v >= 80 else "#EA580C" if v >= 65 else "#CA8A04" if v >= 40 else "#38BDF8"
                 for v in sub_vals
             ]
             fig_sub = go.Figure(
@@ -808,18 +868,34 @@ def render_tab_l2_diagnostics(
                     marker_color=sub_colors,
                     text=[f"{v:.1f}" for v in sub_vals],
                     textposition="outside",
+                    textfont=dict(size=11),
+                    cliponaxis=False,
                 )
             )
-            fig_sub.add_vline(x=80, line_dash="dash", line_color="#DC2626")
-            fig_sub.add_vline(x=65, line_dash="dot", line_color="#EA580C")
-            fig_sub.update_layout(xaxis_range=[0, 112])
+            fig_sub.add_vline(
+                x=80,
+                line_dash="dash",
+                line_color="#DC2626",
+                annotation_text="P1 (80)",
+                annotation_position="top",
+                annotation_font=dict(size=10, color="#FCA5A5"),
+            )
+            fig_sub.add_vline(
+                x=65,
+                line_dash="dot",
+                line_color="#EA580C",
+                annotation_text="P2 (65)",
+                annotation_position="top",
+                annotation_font=dict(size=10, color="#FDBA74"),
+            )
             apply_isa101_chart_layout(
                 fig_sub,
                 xaxis_title="Sub-Score (0-100)",
                 yaxis_title="",
-                height=210,
+                height=230,
                 show_legend=False,
             )
+            fig_sub.update_xaxes(range=[0, 114])
             st.plotly_chart(fig_sub, width="stretch", config=PLOTLY_CONFIG)
 
     with dir_col:
@@ -846,7 +922,6 @@ def render_tab_l2_diagnostics(
             casc_delta = float(asset_info.get("cascading_delta", 0.0))
             contribs = asset_info.get("cascading_contributors") or []
             if casc_delta > 0.0 or contribs:
-                st.space("small")
                 st.markdown(
                     f"**Upstream Cascading Contagion (`$graphLookup`):** "
                     f"`{casc_score:.1f}/100` (`+{casc_delta:.1f}` above local `{asset_info['risk_score']:.1f}`)"
@@ -854,6 +929,11 @@ def render_tab_l2_diagnostics(
                 for c in contribs[:3]:
                     if isinstance(c, dict) and c.get("asset_id"):
                         st.markdown(f"- Downstream contributor `{c['asset_id']}` -> `{c.get('propagated_score', 0):.1f}`")
+            else:
+                st.caption(
+                    f"Graph Contagion ($graphLookup): Cascading Risk {casc_score:.1f}/100 "
+                    f"(0.0 upstream elevation above local {asset_info['risk_score']:.1f})."
+                )
 
     st.space("small")
 
@@ -869,6 +949,7 @@ def render_tab_l2_diagnostics(
         with st.container(border=True):
             render_panel_header("ACTIVE LOAD VS. RATED CAPACITY", f"kW // LAST {diag_lookback}M ({len(tdf)} PTS)")
             rated_kva = float(asset_info["rated_kva"])
+            max_load_val = max(rated_kva, float(tdf["load_kw"].max()) if not tdf["load_kw"].dropna().empty else rated_kva)
             fig_load = go.Figure()
             fig_load.add_trace(
                 go.Scatter(
@@ -876,9 +957,9 @@ def render_tab_l2_diagnostics(
                     y=tdf["load_kw"],
                     mode="lines",
                     name="Active Load (kW)",
-                    line=dict(color="#38BDF8", width=2.0),
+                    line=dict(color="#38BDF8", width=2.1),
                     fill="tozeroy",
-                    fillcolor="rgba(56, 189, 248, 0.08)",
+                    fillcolor="rgba(56, 189, 248, 0.09)",
                 )
             )
             trips = tdf[tdf["event_flag"] == "BREAKER_TRIP"]
@@ -898,6 +979,7 @@ def render_tab_l2_diagnostics(
                 line_color="#DC2626",
                 annotation_text=f"100% Rated ({rated_kva:,.0f} kVA)",
                 annotation_position="top left",
+                annotation_font=dict(size=10, color="#FCA5A5"),
             )
             fig_load.add_hline(
                 y=0.85 * rated_kva,
@@ -905,8 +987,10 @@ def render_tab_l2_diagnostics(
                 line_color="#CA8A04",
                 annotation_text=f"85% Warning ({0.85 * rated_kva:,.0f} kVA)",
                 annotation_position="bottom left",
+                annotation_font=dict(size=10, color="#FDE047"),
             )
             apply_isa101_chart_layout(fig_load, yaxis_title="Load (kW)", height=330, x_range=x_range)
+            fig_load.update_yaxes(range=[0, max_load_val * 1.15])
             st.plotly_chart(fig_load, width="stretch", config=PLOTLY_CONFIG)
 
     with t_col2:
@@ -920,6 +1004,7 @@ def render_tab_l2_diagnostics(
                 )
             else:
                 thermal_df = tdf.dropna(subset=["oil_temp_c"]).copy()
+                max_t_val = max(oil_limit, float(thermal_df["oil_temp_c"].max()))
                 fig_oil = go.Figure()
                 fig_oil.add_trace(
                     go.Scatter(
@@ -927,7 +1012,9 @@ def render_tab_l2_diagnostics(
                         y=thermal_df["oil_temp_c"],
                         mode="lines",
                         name="Top-Oil Temp (°C)",
-                        line=dict(color="#EA580C", width=2.0),
+                        line=dict(color="#EA580C", width=2.1),
+                        fill="tozeroy",
+                        fillcolor="rgba(234, 88, 12, 0.08)",
                     )
                 )
                 if thermal_df["ambient_temp_c"].notna().any():
@@ -937,7 +1024,7 @@ def render_tab_l2_diagnostics(
                             y=thermal_df["ambient_temp_c"],
                             mode="lines",
                             name="Ambient Temp (°C)",
-                            line=dict(color="#8B949E", width=1.6, dash="dot"),
+                            line=dict(color="#94A3B8", width=1.6, dash="dot"),
                         )
                     )
                 fig_oil.add_hline(
@@ -946,6 +1033,7 @@ def render_tab_l2_diagnostics(
                     line_color="#DC2626",
                     annotation_text=f"IEC Max Limit ({oil_limit:.0f} C)",
                     annotation_position="top left",
+                    annotation_font=dict(size=10, color="#FCA5A5"),
                 )
                 fig_oil.add_hline(
                     y=0.85 * oil_limit,
@@ -953,8 +1041,10 @@ def render_tab_l2_diagnostics(
                     line_color="#CA8A04",
                     annotation_text=f"85% Watch ({0.85 * oil_limit:.1f} C)",
                     annotation_position="bottom left",
+                    annotation_font=dict(size=10, color="#FDE047"),
                 )
                 apply_isa101_chart_layout(fig_oil, yaxis_title="Temperature (°C)", height=330, x_range=x_range)
+                fig_oil.update_yaxes(range=[0, max_t_val * 1.15])
                 st.plotly_chart(fig_oil, width="stretch", config=PLOTLY_CONFIG)
 
     st.space("small")
@@ -968,7 +1058,7 @@ def render_tab_l2_diagnostics(
                 y=tdf["voltage_pu"],
                 mode="lines",
                 name="Voltage (p.u.)",
-                line=dict(color="#94A3B8", width=2.0),
+                line=dict(color="#CBD5E1", width=2.0),
             ),
             secondary_y=False,
         )
@@ -979,25 +1069,27 @@ def render_tab_l2_diagnostics(
                     y=tdf["power_factor"],
                     mode="lines",
                     name="Power Factor",
-                    line=dict(color="#38BDF8", width=1.8, dash="dash"),
+                    line=dict(color="#38BDF8", width=1.9, dash="dash"),
                 ),
                 secondary_y=True,
             )
-        fig_pq.add_hrect(y0=0.95, y1=1.05, fillcolor="rgba(100, 116, 139, 0.12)", line_width=0, secondary_y=False)
+        fig_pq.add_hrect(y0=0.95, y1=1.05, fillcolor="rgba(100, 116, 139, 0.11)", line_width=0, secondary_y=False)
         fig_pq.add_hline(
             y=0.95,
             line_dash="dot",
             line_color="#CA8A04",
-            annotation_text="0.95 p.u. Low Limit",
+            annotation_text="0.95 p.u. Low",
             annotation_position="bottom left",
+            annotation_font=dict(size=10, color="#FDE047"),
             secondary_y=False,
         )
         fig_pq.add_hline(
             y=1.05,
             line_dash="dot",
             line_color="#CA8A04",
-            annotation_text="1.05 p.u. High Limit",
+            annotation_text="1.05 p.u. High",
             annotation_position="top left",
+            annotation_font=dict(size=10, color="#FDE047"),
             secondary_y=False,
         )
         if tdf["power_factor"].notna().any():
@@ -1007,11 +1099,12 @@ def render_tab_l2_diagnostics(
                 line_color="#EA580C",
                 annotation_text="0.85 PF Limit",
                 annotation_position="bottom right",
+                annotation_font=dict(size=10, color="#FDBA74"),
                 secondary_y=True,
             )
         apply_isa101_chart_layout(fig_pq, yaxis_title="Voltage (p.u.)", height=300, x_range=x_range)
-        fig_pq.update_yaxes(title_text="Voltage (p.u.)", secondary_y=False, gridcolor="#1E293B")
-        fig_pq.update_yaxes(title_text="Power Factor", range=[0.5, 1.05], secondary_y=True, showgrid=False)
+        fig_pq.update_yaxes(title_text="Voltage (p.u.)", range=[0.88, 1.08], dtick=0.05, secondary_y=False, gridcolor="#1E293B")
+        fig_pq.update_yaxes(title_text="Power Factor", range=[0.75, 1.02], dtick=0.05, secondary_y=True, showgrid=False)
         st.plotly_chart(fig_pq, width="stretch", config=PLOTLY_CONFIG)
 
     if tdf["frequency_hz"].notna().any():
@@ -1038,24 +1131,41 @@ def render_tab_l2_diagnostics(
                     y=freq_df["frequency_hz"],
                     mode="lines",
                     name="Grid Frequency (Hz)",
-                    line=dict(color="#10B981", width=2.0),
+                    line=dict(color="#10B981", width=2.1),
+                    fill="tozeroy",
+                    fillcolor="rgba(16, 185, 129, 0.07)",
                 )
             )
             fig_freq.add_hrect(
                 y0=49.90,
                 y1=50.05,
-                fillcolor="rgba(16, 185, 129, 0.10)",
+                fillcolor="rgba(16, 185, 129, 0.09)",
                 line_width=0,
             )
-            fig_freq.add_hline(y=49.90, line_dash="dot", line_color="#CA8A04", annotation_text="49.90 Hz Low Band")
-            fig_freq.add_hline(y=50.05, line_dash="dot", line_color="#CA8A04", annotation_text="50.05 Hz High Band")
+            fig_freq.add_hline(
+                y=49.90,
+                line_dash="dot",
+                line_color="#CA8A04",
+                annotation_text="49.90 Hz Low",
+                annotation_position="bottom right",
+                annotation_font=dict(size=10, color="#FDE047"),
+            )
+            fig_freq.add_hline(
+                y=50.05,
+                line_dash="dot",
+                line_color="#CA8A04",
+                annotation_text="50.05 Hz High",
+                annotation_position="top right",
+                annotation_font=dict(size=10, color="#FDE047"),
+            )
             apply_isa101_chart_layout(
                 fig_freq,
                 yaxis_title="Frequency (Hz)",
-                height=240,
+                height=245,
                 x_range=x_range,
                 show_legend=False,
             )
+            fig_freq.update_yaxes(range=[49.87, 50.08], dtick=0.05)
             st.plotly_chart(fig_freq, width="stretch", config=PLOTLY_CONFIG)
 
 
@@ -1120,7 +1230,7 @@ def render_tab_l3_alarms(
                 "label": "RESOLVED [AUTO]",
                 "value": f"{res_n:,}",
                 "sub": f"{auto_res} Auto-Verified Closures",
-                "tone": "accent" if auto_res > 0 else "normal",
+                "tone": "ok" if auto_res > 0 else "normal",
                 "bar_pct": (100.0 * res_n / total_inc),
             },
         ]
@@ -1138,14 +1248,14 @@ def render_tab_l3_alarms(
                 for c in [
                     "status_badge",
                     "risk_badge",
-                    "incident_id",
                     "asset_id",
-                    "feeder_id",
                     "zone_type",
                     "risk_score",
                     "tier_label",
                     "verification_progress",
                     "auto_verified",
+                    "incident_id",
+                    "feeder_id",
                     "acknowledged_by",
                     "fix_applied_by",
                     "triggered_reasons",
@@ -1160,20 +1270,20 @@ def render_tab_l3_alarms(
                 width="stretch",
                 hide_index=True,
                 column_config={
-                    "status_badge": st.column_config.TextColumn("State", width="medium"),
-                    "risk_badge": st.column_config.TextColumn("Priority", width="medium"),
-                    "incident_id": st.column_config.TextColumn("Incident ID", width="medium"),
-                    "asset_id": st.column_config.TextColumn("Asset ID", width="medium"),
-                    "feeder_id": st.column_config.TextColumn("Feeder", width="medium"),
+                    "status_badge": st.column_config.TextColumn("State", width="small"),
+                    "risk_badge": st.column_config.TextColumn("Priority", width="small"),
+                    "asset_id": st.column_config.TextColumn("Asset ID", width="small"),
                     "zone_type": st.column_config.TextColumn("Zone", width="small"),
                     "risk_score": st.column_config.ProgressColumn(
-                        "Risk Score", min_value=0.0, max_value=100.0, format="%.1f"
+                        "Risk Score", min_value=0.0, max_value=100.0, format="%.1f", width="small"
                     ),
-                    "tier_label": st.column_config.TextColumn("Escalation Tier", width="small"),
-                    "verification_progress": st.column_config.TextColumn("Verification", width="small"),
-                    "auto_verified": st.column_config.CheckboxColumn("Auto-Verified"),
-                    "acknowledged_by": st.column_config.TextColumn("Acknowledged By"),
-                    "fix_applied_by": st.column_config.TextColumn("Fix Applied By"),
+                    "tier_label": st.column_config.TextColumn("Tier", width="small"),
+                    "verification_progress": st.column_config.TextColumn("Verify", width="small"),
+                    "auto_verified": st.column_config.CheckboxColumn("Auto", width="small"),
+                    "incident_id": st.column_config.TextColumn("Incident ID", width="medium"),
+                    "feeder_id": st.column_config.TextColumn("Feeder", width="small"),
+                    "acknowledged_by": st.column_config.TextColumn("Ack By", width="small"),
+                    "fix_applied_by": st.column_config.TextColumn("Fix By", width="small"),
                     "triggered_reasons": st.column_config.TextColumn("Root Cause", width="large"),
                 },
             )
@@ -1250,7 +1360,26 @@ def render_tab_l3_alarms(
                     }
                     _rerun_control_room()
             else:
-                st.info("No active incidents require operator acknowledgement.")
+                st.info("Alarm Queue Clear -- No active incidents require operator acknowledgement.")
+                st.markdown(
+                    f"""
+                    <div class="adms-policy-grid">
+                        <div class="adms-policy-cell">
+                            <div class="adms-policy-lbl">QUEUE STATE</div>
+                            <div class="adms-policy-val" style="color:#34D399;">STANDBY / CLEAR</div>
+                        </div>
+                        <div class="adms-policy-cell">
+                            <div class="adms-policy-lbl">VERIFY TARGET</div>
+                            <div class="adms-policy-val">{settings.verify_consecutive_windows} NORMAL WINDOWS</div>
+                        </div>
+                        <div class="adms-policy-cell">
+                            <div class="adms-policy-lbl">AUTO-CLOSED</div>
+                            <div class="adms-policy-val">{auto_res:,} INCIDENT(S)</div>
+                        </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
 
     with push_col:
         with st.container(border=True):
@@ -1283,7 +1412,7 @@ def render_tab_l3_alarms(
 
 
 def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
-    """Render L4 // MONGODB DATA ENGINE & BENCHMARKS: live collStats, IXSCAN chart, report."""
+    """Render L4 // MONGODB DATA ENGINE & BENCHMARKS: unified mirror parity, live collStats, explain, report."""
     import pandas as pd
     import plotly.graph_objects as go
     import streamlit as st
@@ -1300,7 +1429,7 @@ def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
     best_speedup = max((float(q.get("wall_speedup_x", 1.0)) for q in comparisons), default=1.0)
     peak_ingest = float(bench_json.get("peak_ingest_docs_per_second", 0.0)) if isinstance(bench_json, dict) else 0.0
 
-    mode_note = "LIVE COLLSTATS / DBSTATS" if stats["is_live_collstats"] else "ESTIMATED (IN-MEMORY DEMO)"
+    mode_note = "LIVE COLLSTATS / DBSTATS" if stats["is_live_collstats"] else "ESTIMATED (IN-MEMORY BACKUP)"
     st.caption(
         f"Server: {stats.get('server_version', 'MongoDB')}  |  Storage Engine: {mode_note}  |  "
         f"Database: {settings.mongodb_db}  |  Stream Mode: {stats['change_stream_status']}  |  "
@@ -1325,40 +1454,108 @@ def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
             {
                 "label": "Compressed vs. Raw",
                 "value": human_bytes(ts_stats.get("storage_size_bytes")),
-                "sub": f"Raw Logical: {human_bytes(ts_stats.get('logical_size_bytes'))}",
+                "sub": f"Raw: {human_bytes(ts_stats.get('logical_size_bytes'))}",
                 "tone": "normal",
                 "bar_pct": min(100.0, (100.0 / ratio_val) if (ratio_val and ratio_val > 0) else 50.0),
             },
             {
                 "label": "TS Compression Ratio",
                 "value": f"{ratio_val:.2f}x" if ratio_val is not None else "n/a",
-                "sub": f"Index Size: {human_bytes(ts_stats.get('index_size_bytes'))}",
+                "sub": f"Indexes: {human_bytes(ts_stats.get('index_size_bytes'))}",
                 "tone": "accent" if (ratio_val or 0) >= 1.2 else "normal",
                 "bar_pct": min(100.0, (ratio_val or 0.0) * 20.0),
             },
             {
-                "label": "IXSCAN Scan Reduction",
+                "label": "IXSCAN Reduction",
                 "value": f"{max_reduction:.1f}%" if comparisons else "n/a",
-                "sub": f"Peak Wall Speedup: {best_speedup:.2f}x (COLLSCAN -> IXSCAN)",
-                "tone": "accent" if max_reduction >= 50.0 else "normal",
+                "sub": f"Speedup {best_speedup:.2f}x (IXSCAN)",
+                "tone": "ok" if max_reduction >= 50.0 else "normal",
                 "bar_pct": max_reduction,
             },
             {
-                "label": "Peak Ingest Throughput",
+                "label": "Peak Ingest Rate",
                 "value": f"{peak_ingest:,.0f}/s" if peak_ingest > 0 else "n/a",
-                "sub": "500k Scale Batch-5000 Benchmark",
+                "sub": "500k Batch-5000 Scale",
                 "tone": "normal",
                 "bar_pct": min(100.0, (peak_ingest / 50000.0) * 100.0) if peak_ingest > 0 else 0.0,
             },
             {
-                "label": "Active Indexes & Stream",
+                "label": "Indexes & Stream",
                 "value": f"{stats['total_active_indexes']:,} IDX",
                 "sub": "REPLICA SET" if "NATIVE" in stats["change_stream_status"] else "POLL FALLBACK",
-                "tone": "accent" if "NATIVE" in stats["change_stream_status"] else "normal",
+                "tone": "ok" if "NATIVE" in stats["change_stream_status"] else "normal",
                 "bar_pct": 100.0,
             },
         ]
     )
+
+    # Unified Dual-Write Parity Panel (MongoDB Atlas Primary + In-Memory Hot Backup)
+    if hasattr(db, "mirror_health_summary"):
+        st.space("small")
+        ms = db.mirror_health_summary(settings)
+        sync_ts = ms.get("last_sync_utc")
+        sync_str = sync_ts.strftime("%H:%M:%S UTC") if isinstance(sync_ts, datetime) else "BOOTSTRAPPED"
+        with st.container(border=True):
+            mh_col, mb1, mb2 = st.columns([3.0, 1.15, 1.15])
+            with mh_col:
+                render_panel_header(
+                    "UNIFIED DUAL-WRITE // MONGODB ATLAS + IN-MEMORY HOT BACKUP",
+                    f"{ms['mode_label']} // SYNC {sync_str}",
+                    meta_tone="ok" if ms["primary_active"] else "watch",
+                )
+            if mb1.button(
+                "Hydrate RAM from Atlas",
+                key="btn_l4_hydrate",
+                disabled=not ms["primary_active"],
+                width="stretch",
+            ):
+                with st.spinner("Hydrating in-memory hot backup from MongoDB Atlas..."):
+                    hres = db.hydrate_mirror_from_primary(settings)
+                if hres.get("ok"):
+                    st.session_state["l4_mirror_feedback"] = {
+                        "tone": "ok",
+                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "message": f"HYDRATED RAM BACKUP -- mirrored {hres['total_mirrored']:,} documents from MongoDB Atlas.",
+                    }
+                else:
+                    st.session_state["l4_mirror_feedback"] = {
+                        "tone": "watch",
+                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "message": f"HYDRATE SKIPPED -- {hres.get('reason', 'primary inactive')}.",
+                    }
+                _rerun_control_room()
+            if mb2.button(
+                "Resync RAM -> Atlas",
+                key="btn_l4_resync",
+                disabled=not ms["has_primary"],
+                width="stretch",
+            ):
+                with st.spinner("Idempotently resyncing in-memory backup back to MongoDB Atlas..."):
+                    rres = db.resync_mirror_to_primary(settings)
+                if rres.get("ok"):
+                    st.session_state["l4_mirror_feedback"] = {
+                        "tone": "ok",
+                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "message": f"RESYNCED TO ATLAS -- idempotently upserted {rres['total_pushed']:,} keyed documents.",
+                    }
+                else:
+                    st.session_state["l4_mirror_feedback"] = {
+                        "tone": "critical",
+                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "message": f"RESYNC FAILED -- {rres.get('reason', 'atlas unreachable')}.",
+                    }
+                _rerun_control_room()
+
+            render_feedback_banner(st.session_state.get("l4_mirror_feedback"))
+            st.caption(
+                f"Mode: {ms['mode_label']}  |  Primary Docs: {ms['total_primary_docs']:,}  |  "
+                f"RAM Backup Docs: {ms['total_mirror_docs']:,}  |  Dual-Writes: {ms['dual_writes_total']:,}  |  "
+                f"RAM-Only Writes: {ms['mirror_only_writes']:,}  |  Failovers: {ms['mirror_fallbacks_total']:,}"
+            )
+            parity_df = pd.DataFrame(ms["collections"])
+            if not ms["has_primary"] and "MongoDB Atlas" in parity_df.columns:
+                parity_df["MongoDB Atlas"] = "--"
+            st.dataframe(parity_df, width="stretch", hide_index=True)
 
     st.space("small")
 
@@ -1409,7 +1606,7 @@ def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
     if comparisons:
         with st.container(border=True):
             render_panel_header(
-                "INDEX IMPACT: EXAMINED DOCUMENTS / BUCKETS (COLLSCAN VS. IXSCAN)",
+                "INDEX IMPACT: EXAMINED DOCS / BUCKETS (COLLSCAN VS. IXSCAN)",
                 "MONGODB EXPLAIN('EXECUTIONSTATS')",
             )
             qb_rows = []
@@ -1427,6 +1624,7 @@ def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
                     )
             if qb_rows:
                 qb_df = pd.DataFrame(qb_rows)
+                max_before = max(int(qb_df["before"].max()), 100)
                 fig_idx = go.Figure()
                 fig_idx.add_trace(
                     go.Bar(
@@ -1434,8 +1632,10 @@ def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
                         y=qb_df["before"],
                         name="Before Index (COLLSCAN / CLUSTERED)",
                         marker_color="#DC2626",
-                        text=qb_df["before"],
+                        text=qb_df["before"].apply(lambda v: f"{v:,}"),
                         textposition="outside",
+                        textfont=dict(size=10),
+                        cliponaxis=False,
                     )
                 )
                 fig_idx.add_trace(
@@ -1444,17 +1644,20 @@ def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
                         y=qb_df["after"],
                         name="After Compound Index (IXSCAN)",
                         marker_color="#38BDF8",
-                        text=[f"{a} (-{r:.0f}%)" for a, r in zip(qb_df["after"], qb_df["reduction_pct"])],
+                        text=[f"{a:,} (-{r:.0f}%)" for a, r in zip(qb_df["after"], qb_df["reduction_pct"])],
                         textposition="outside",
+                        textfont=dict(size=10),
+                        cliponaxis=False,
                     )
                 )
-                fig_idx.update_layout(barmode="group")
+                fig_idx.update_layout(barmode="group", bargap=0.22, bargroupgap=0.10)
                 apply_isa101_chart_layout(
                     fig_idx,
                     xaxis_title="Benchmark Workload",
                     yaxis_title="Docs / Buckets Examined",
-                    height=340,
+                    height=360,
                 )
+                fig_idx.update_yaxes(range=[0, max_before * 1.24])
                 st.plotly_chart(fig_idx, width="stretch", config=PLOTLY_CONFIG)
 
         st.space("small")
@@ -1472,10 +1675,10 @@ def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
 
     if not stats["is_live_collstats"]:
         st.space("small")
-        with st.expander("Upgrade to 24/7 Persistent Cloud Storage (Free MongoDB Atlas M0)", expanded=False):
+        with st.expander("Attach 24/7 Persistent Cloud Primary (Free MongoDB Atlas M0)", expanded=False):
             st.markdown(
                 """
-This deployment already ingests **live KPTCL SLDC Karnataka grid telemetry**, **live Open-Meteo Bengaluru weather**, and **real OSM KPTCL/BESCOM substations**. To persist historical Time Series buckets across restarts with native MongoDB `$setWindowFields`, `$graphLookup`, and Change Streams for free:
+This deployment currently runs on the **In-Memory Hot Backup** with live KPTCL SLDC Karnataka grid telemetry, live Open-Meteo Bengaluru weather, and real OSM KPTCL/BESCOM substations. To enable **Unified Dual-Write (Atlas Primary + In-Memory Backup)** with persistent Time Series buckets and Change Streams for free:
 
 1. Create a free **M0 Sandbox cluster** on MongoDB Atlas and allow network access (`0.0.0.0/0`).
 2. In Streamlit Community Cloud, open **App Settings -> Secrets** and configure `MONGODB_URI` (see `.env.example` for the Atlas SRV format):
@@ -1483,6 +1686,6 @@ This deployment already ingests **live KPTCL SLDC Karnataka grid telemetry**, **
    MONGODB_URI = "<your-mongodb-atlas-srv-uri>"
    MONGODB_DB = "grid_risk_engine"
    ```
-3. Restart the app and select **Live MongoDB** in the sidebar.
+3. Restart the app — it automatically connects to MongoDB Atlas as Primary and mirrors every write to the In-Memory Hot Backup.
 """
             )

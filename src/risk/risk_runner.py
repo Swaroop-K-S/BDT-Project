@@ -54,6 +54,11 @@ ExecutionMode = Literal["auto", "merge", "python_fallback"]
 
 
 def _is_mongomock_db(db: Database[dict[str, Any]]) -> bool:
+    if getattr(db, "is_mirror_only", False):
+        return True
+    primary = getattr(db, "primary_db", None)
+    if primary is not None:
+        return type(primary).__module__.startswith("mongomock")
     return type(db).__module__.startswith("mongomock")
 
 

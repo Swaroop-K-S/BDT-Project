@@ -14,19 +14,29 @@ def render_sidebar_brand(
     source_mode: str,
     live_reachable: bool,
     live_feeds_active: bool = False,
+    mirror_status: str = "",
 ) -> None:
-    """Render compact SCADA brand lockup with live connection indicator dot."""
-    if source_mode == "Live MongoDB" and live_reachable:
+    """Render compact SCADA brand lockup with live unified storage indicator dot."""
+    ms = str(mirror_status or "").upper()
+    if ms == "ATLAS + RAM MIRROR" or (source_mode == "Live MongoDB" and live_reachable):
         conn_dot = "#10B981"
-        conn_label = "CONNECTED: MONGODB LIVE"
+        conn_label = "ATLAS + RAM MIRROR" if ms else "CONNECTED: MONGODB LIVE"
+        dot_cls = "adms-live-beacon"
+    elif ms == "RAM BACKUP (FAILOVER)":
+        conn_dot = "#CA8A04"
+        conn_label = "RAM BACKUP (FAILOVER)"
+        dot_cls = "adms-conn-dot"
+    elif ms == "IN-MEMORY ONLY" and live_feeds_active:
+        conn_dot = "#10B981"
+        conn_label = "LIVE FEEDS + RAM BACKUP"
         dot_cls = "adms-live-beacon"
     elif source_mode == "In-Memory Demo" and live_feeds_active:
         conn_dot = "#10B981"
         conn_label = "LIVE HYBRID FEEDS"
         dot_cls = "adms-live-beacon"
-    elif source_mode == "In-Memory Demo":
+    elif source_mode == "In-Memory Demo" or ms == "IN-MEMORY ONLY":
         conn_dot = "#CA8A04"
-        conn_label = "DEMO MODE"
+        conn_label = "IN-MEMORY BACKUP"
         dot_cls = "adms-conn-dot"
     else:
         conn_dot = "#DC2626"
@@ -36,12 +46,40 @@ def render_sidebar_brand(
     slot.markdown(
         f"""
         <div class="adms-sidebar-brand">
-            <div class="adms-sidebar-kicker">SCADA // ADMS v3.0</div>
+            <div class="adms-sidebar-kicker">SCADA // ADMS v4.0</div>
             <div class="adms-sidebar-sub">Bengaluru Live Grid Digital Twin</div>
             <div class="adms-sidebar-conn">
                 <span class="{dot_cls}" style="background-color:{conn_dot};margin-right:0;"></span>
-                <span>{conn_label}</span>
+                <span>{html.escape(conn_label)}</span>
             </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_sidebar_storage_card(mirror_summary: dict[str, Any]) -> None:
+    """Render compact unified dual-write storage summary card in the sidebar."""
+    import streamlit as st
+
+    primary_active = bool(mirror_summary.get("primary_active"))
+    has_primary = bool(mirror_summary.get("has_primary"))
+    card_cls = "adms-mirror-card" if primary_active else "adms-mirror-card adms-mirror-card-warn"
+    pri_label = "MONGODB ATLAS" if primary_active else ("OFFLINE (FAILOVER)" if has_primary else "UNCONFIGURED")
+    pri_cls = "adms-mirror-val-ok" if primary_active else "adms-mirror-val-warn"
+    p_docs = int(mirror_summary.get("total_primary_docs", 0))
+    m_docs = int(mirror_summary.get("total_mirror_docs", 0))
+    dw_cnt = int(mirror_summary.get("dual_writes_total", 0))
+    parity_txt = f"{p_docs:,} / {m_docs:,}" if has_primary else f"{m_docs:,} RAM docs"
+
+    st.markdown(
+        f"""
+        <div class="{card_cls}">
+            <div class="adms-mirror-title">UNIFIED DUAL-WRITE ENGINE</div>
+            <div class="adms-mirror-row"><span>PRIMARY</span><span class="{pri_cls}">{html.escape(pri_label)}</span></div>
+            <div class="adms-mirror-row"><span>HOT BACKUP</span><span class="adms-mirror-val-ok">IN-MEMORY RAM</span></div>
+            <div class="adms-mirror-row"><span>DOCS (PRI/RAM)</span><span class="adms-mirror-val">{html.escape(parity_txt)}</span></div>
+            <div class="adms-mirror-row"><span>DUAL-WRITES</span><span class="adms-mirror-val">{dw_cnt:,} ops</span></div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -55,8 +93,9 @@ def render_adms_header(
     sync_utc_str: str,
     source_mode: str,
     feed_status: str = "",
+    mirror_status: str = "",
 ) -> None:
-    """Render single-row state-reactive ADMS command header bar."""
+    """Render state-reactive ADMS command header bar with unified storage pill."""
     import streamlit as st
 
     if kpis is None:
@@ -77,12 +116,31 @@ def render_adms_header(
         cond_cls = "adms-pill-normal"
         hdr_cls = "adms-header-normal"
 
-    if source_mode == "Live MongoDB":
+    ms = str(mirror_status or "").upper()
+    if ms == "ATLAS + RAM MIRROR":
+        src_tag = "ATLAS + RAM MIRROR"
+        src_pill_cls = "adms-pill adms-pill-live"
+        src_dot = '<span class="adms-live-beacon" style="margin-right:0;"></span>'
+    elif ms == "RAM BACKUP (FAILOVER)":
+        src_tag = "RAM BACKUP FAILOVER"
+        src_pill_cls = "adms-pill adms-pill-watch"
+        src_dot = ""
+    elif ms == "IN-MEMORY ONLY":
+        src_tag = "LIVE + RAM BACKUP" if str(feed_status).upper() == "LIVE" else "RAM BACKUP"
+        src_pill_cls = "adms-pill adms-pill-live" if str(feed_status).upper() == "LIVE" else "adms-pill"
+        src_dot = '<span class="adms-live-beacon" style="margin-right:0;"></span>' if str(feed_status).upper() == "LIVE" else ""
+    elif source_mode == "Live MongoDB":
         src_tag = "MONGODB LIVE"
+        src_pill_cls = "adms-pill adms-pill-live"
+        src_dot = '<span class="adms-live-beacon" style="margin-right:0;"></span>'
     elif str(feed_status).upper() == "LIVE":
         src_tag = "LIVE HYBRID TWIN"
+        src_pill_cls = "adms-pill adms-pill-live"
+        src_dot = '<span class="adms-live-beacon" style="margin-right:0;"></span>'
     else:
-        src_tag = "IN-MEMORY DEMO"
+        src_tag = "IN-MEMORY BACKUP"
+        src_pill_cls = "adms-pill"
+        src_dot = ""
 
     op_esc = html.escape(operator_name)
     sync_esc = html.escape(sync_utc_str)
@@ -91,12 +149,12 @@ def render_adms_header(
         <div class="adms-header {hdr_cls}">
             <div class="adms-header-left">
                 <div class="adms-title">GRID RISK ENGINE // ADMS CONTROL ROOM</div>
-                <div class="adms-subtitle">Real-Time Bengaluru Power Grid Digital Twin -- KPTCL SLDC + Open-Meteo + MongoDB Time Series</div>
+                <div class="adms-subtitle">Bengaluru Grid Digital Twin | KPTCL SLDC + Open-Meteo + MongoDB Atlas &amp; RAM Mirror</div>
             </div>
             <div class="adms-status-group">
                 <span class="adms-pill {cond_cls}">{cond_text}</span>
                 <span class="adms-pill">OP: {op_esc}</span>
-                <span class="adms-pill">{src_tag} | {sync_esc}</span>
+                <span class="{src_pill_cls}">{src_dot}{html.escape(src_tag)} | {sync_esc}</span>
             </div>
         </div>
         """,
@@ -244,7 +302,7 @@ def render_panel_header(title: str, meta: str = "", *, meta_tone: str = "") -> N
 
 
 def render_kpi_grid(cards: list[dict[str, Any]]) -> None:
-    """Render structured ISA-101 KPI cards in a responsive CSS grid."""
+    """Render structured ISA-101 KPI cards in a balanced CSS grid with zero orphan rows."""
     import streamlit as st
 
     tone_fill = {
@@ -252,6 +310,7 @@ def render_kpi_grid(cards: list[dict[str, Any]]) -> None:
         "high": "#EA580C",
         "watch": "#CA8A04",
         "accent": "#38BDF8",
+        "ok": "#10B981",
         "normal": "#475569",
     }
     tone_sub_cls = {
@@ -259,9 +318,11 @@ def render_kpi_grid(cards: list[dict[str, Any]]) -> None:
         "high": "adms-kpi-sub-high",
         "watch": "adms-kpi-sub-watch",
         "accent": "adms-kpi-sub-accent",
+        "ok": "adms-kpi-sub-ok",
         "normal": "",
     }
-    parts = ['<div class="adms-kpi-grid">']
+    grid_cls = f"adms-kpi-grid adms-kpi-grid-{len(cards)}" if len(cards) in {4, 5, 6} else "adms-kpi-grid"
+    parts = [f'<div class="{grid_cls}">']
     for c in cards:
         tone = str(c.get("tone", "normal"))
         label = html.escape(str(c.get("label", "")))
@@ -347,31 +408,44 @@ def render_equipment_faceplate(asset_info: Any) -> None:
     )
 
 
+def _clean_lineage_token(val: Any) -> str:
+    if val is None:
+        return ""
+    txt = str(val).strip()
+    if txt.lower() in {"", "nan", "none", "null", "nat"}:
+        return ""
+    return txt
+
+
 def render_asset_lineage_strip(asset_info: Any, provenance: dict[str, Any] | None = None) -> None:
     """Render compact topology lineage + live substation micro-weather bar for L2 Diagnostics."""
     import streamlit as st
 
     prov = provenance or {}
-    sid = str(asset_info["substation_id"])
-    fdr = str(asset_info["feeder_id"])
-    aid = str(asset_info["asset_id"])
-    upstream = asset_info.get("upstream_feeder_id") if hasattr(asset_info, "get") else None
+    sid = _clean_lineage_token(asset_info["substation_id"])
+    fdr = _clean_lineage_token(asset_info["feeder_id"])
+    aid = _clean_lineage_token(asset_info["asset_id"])
+    upstream = _clean_lineage_token(asset_info.get("upstream_feeder_id") if hasattr(asset_info, "get") else None)
     sub_names = prov.get("substation_names") or {}
     sub_label = f"{sid} ({sub_names[sid]})" if sid in sub_names else sid
 
-    hops: list[str] = [sub_label]
-    if upstream and str(upstream) not in {sid, fdr, aid}:
-        hops.append(str(upstream))
-    if fdr and fdr not in {sid, aid} and fdr not in hops:
+    hops: list[str] = [sub_label] if sub_label else []
+    seen_ids = {sid} if sid else set()
+    if upstream and upstream not in seen_ids and upstream not in {fdr, aid}:
+        hops.append(upstream)
+        seen_ids.add(upstream)
+    if fdr and fdr not in seen_ids and fdr != aid:
         hops.append(fdr)
-    if aid not in hops:
+        seen_ids.add(fdr)
+    if aid and aid not in seen_ids:
         hops.append(aid)
     path_txt = " -> ".join(hops)
 
-    op = str(asset_info.get("operator", "BESCOM/KPTCL")) if hasattr(asset_info, "get") else "BESCOM/KPTCL"
+    op = _clean_lineage_token(asset_info.get("operator", "BESCOM/KPTCL") if hasattr(asset_info, "get") else "BESCOM/KPTCL") or "BESCOM/KPTCL"
     kv = asset_info.get("voltage_kv") if hasattr(asset_info, "get") else None
-    kv_txt = f"{float(kv):.0f} kV" if kv is not None and str(kv) != "nan" else ""
-    osm_id = asset_info.get("osm_id") if hasattr(asset_info, "get") else None
+    kv_clean = _clean_lineage_token(kv)
+    kv_txt = f"{float(kv_clean):.0f} kV" if kv_clean else ""
+    osm_id = _clean_lineage_token(asset_info.get("osm_id") if hasattr(asset_info, "get") else None)
     meta_bits = [bit for bit in (op, kv_txt, f"OSM:{osm_id}" if osm_id else "") if bit]
     meta_txt = " | ".join(meta_bits)
 
@@ -432,5 +506,8 @@ def render_cold_start_guide(cold_start: dict[str, Any], source_mode: str) -> Non
    ```
 """
     )
-    if source_mode == "Live MongoDB":
-        st.caption("Use Run Risk Pipeline in the sidebar to initialize and score data directly from the control room.")
+    if source_mode in {"Live MongoDB", "Unified (Atlas + RAM Backup)"}:
+        st.caption(
+            "Use the one-click initializer above or Run Risk Pipeline in the sidebar to populate both "
+            "MongoDB Atlas and the in-memory hot backup simultaneously."
+        )

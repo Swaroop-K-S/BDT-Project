@@ -20,7 +20,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from src.config import GridSettings
-from src.db.connection import check_connection, get_database
+from src.db.connection import check_connection
 from src.ingest.simulator import FaultProfile, load_or_seed_topology, run_simulation_ingest
 from src.logging_utils import configure_logging, get_logger
 from src.risk.risk_runner import run_risk_pipeline
@@ -28,8 +28,10 @@ from src.ui.components import (
     render_adms_header,
     render_cold_start_guide,
     render_sidebar_brand,
+    render_sidebar_storage_card,
 )
 from src.ui.data import (
+    UNIFIED_STORAGE_MODE,
     _load_dashboard_frames,
     bootstrap_live_atlas_database,
     build_demo_database,
@@ -37,6 +39,7 @@ from src.ui.data import (
     can_trigger_live_actions,
     compute_kpis,
     create_live_feed_collectors,
+    create_unified_mirrored_database,
     get_cold_start_status,
     get_live_collection_stats,
     is_mongodb_uri_configured,
@@ -71,6 +74,7 @@ logger = get_logger(__name__)
 __all__ = [
     "RISK_LEVEL_COLORS",
     "RISK_LEVEL_ORDER",
+    "UNIFIED_STORAGE_MODE",
     "_load_dashboard_frames",
     "bootstrap_live_atlas_database",
     "build_demo_database",
@@ -78,6 +82,7 @@ __all__ = [
     "can_trigger_live_actions",
     "compute_kpis",
     "create_live_feed_collectors",
+    "create_unified_mirrored_database",
     "format_incident_badge",
     "format_risk_badge",
     "get_cold_start_status",
@@ -204,96 +209,108 @@ def render_streamlit_app() -> None:
     settings = GridSettings()
     force_demo = os.environ.get("GRID_UI_DEMO_ONLY", "").strip().lower() in {"1", "true", "yes"}
     force_offline = os.environ.get("GRID_UI_OFFLINE_ONLY", "").strip().lower() in {"1", "true", "yes"}
-    live_reachable, live_error = _probe_mongodb_cached(st, settings, force_demo=force_demo)
+    live_reachable, _live_error = _probe_mongodb_cached(st, settings, force_demo=force_demo)
+    source_mode = UNIFIED_STORAGE_MODE
 
-    # Sidebar — Brand Lockup & Session Settings
+    # Sidebar — Brand Lockup, Unified Storage Card & Streamlined Session Controls
     with st.sidebar:
         brand_slot = st.empty()
-        st.markdown('<div class="adms-section-hdr">ADMS SESSION</div>', unsafe_allow_html=True)
-        source_mode = st.radio(
-            "Data Source",
-            options=["Live MongoDB", "In-Memory Demo"],
-            index=0 if (live_reachable and not force_demo) else 1,
-        )
+        storage_slot = st.empty()
+        reconnect_slot = st.empty()
+
+        st.markdown('<div class="adms-section-hdr">LIVE FEEDS &amp; CADENCE</div>', unsafe_allow_html=True)
         live_feeds_enabled = st.toggle(
             "Live External Feeds (KPTCL + Weather)",
             value=not force_offline,
             help="Poll live Karnataka KPTCL SLDC demand/frequency/ESCOMs and Open-Meteo Bengaluru substation weather.",
         )
-        use_real_osm = st.toggle(
-            "Real Bengaluru OSM Substations",
-            value=True,
-            help="Anchor grid hierarchy to real KPTCL/BESCOM substation GPS coordinates from OpenStreetMap.",
-        )
-        render_sidebar_brand(
-            brand_slot,
-            source_mode=source_mode,
-            live_reachable=live_reachable,
-            live_feeds_active=live_feeds_enabled,
-        )
-        fault_profile: FaultProfile = st.selectbox(
-            "Simulation Fault Profile",
-            options=["mixed_stress", "extreme_storm", "normal"],
-            index=0,
-        )
-        operator_name = st.text_input("Operator ID", value="shift-lead-01")
         auto_refresh = st.toggle(
             "Auto-Sync (KPTCL 60s Cadence)",
             value=True,
             help="Automatically polls KPTCL SLDC on its real 60-second SCADA web publish cycle (Open-Meteo refreshes every 15 min).",
         )
-        refresh_interval_s = st.select_slider(
-            "Upstream Poll Cadence (s)",
-            options=[60, 120, 300],
-            value=60,
-            disabled=not auto_refresh,
-            help="Matches KPTCL SLDC's authentic 60s refresh schedule (no synthetic 1s interpolation).",
-        )
+
+        with st.expander("Session & Topology Settings", expanded=False):
+            use_real_osm = st.toggle(
+                "Real Bengaluru OSM Substations",
+                value=True,
+                help="Anchor grid hierarchy to real KPTCL/BESCOM substation GPS coordinates from OpenStreetMap.",
+            )
+            fault_profile: FaultProfile = st.selectbox(
+                "Simulation Fault Profile",
+                options=["mixed_stress", "extreme_storm", "normal"],
+                index=0,
+            )
+            operator_name = st.text_input("Operator ID", value="shift-lead-01")
+            refresh_interval_s = st.select_slider(
+                "Upstream Poll Cadence (s)",
+                options=[60, 120, 300],
+                value=60,
+                disabled=not auto_refresh,
+                help="Matches KPTCL SLDC's authentic 60s refresh schedule (no synthetic 1s interpolation).",
+            )
 
     collector_key = f"_live_collectors_offline{int(not live_feeds_enabled)}"
     if collector_key not in st.session_state:
         st.session_state[collector_key] = create_live_feed_collectors(offline_only=not live_feeds_enabled)
     kptcl_collector, weather_collector = st.session_state[collector_key]
 
-    if source_mode == "Live MongoDB" and not live_reachable:
-        render_adms_header(
-            kpis=None,
-            operator_name=operator_name,
-            sync_utc_str="DISCONNECTED",
-            source_mode=source_mode,
-        )
-        st.error(f"MongoDB unreachable ({settings.redacted_summary()['mongodb_host']}): {live_error}")
-        st.info("Start local MongoDB (`docker compose up -d`), verify `.env`, or select In-Memory Demo.")
-        return
-
-    if source_mode == "In-Memory Demo":
-        cache_key = f"demo_db_{fault_profile}_osm{int(use_real_osm)}_live{int(live_feeds_enabled)}"
-        if cache_key not in st.session_state:
-            spinner_txt = (
-                "Initializing Bengaluru OSM grid & polling live KPTCL SLDC (60s) + Open-Meteo (15m)..."
-                if live_feeds_enabled
-                else "Initializing Bengaluru in-memory digital twin..."
-            )
-            with st.spinner(spinner_txt):
-                demo_db, _ = build_demo_database(
-                    fault_profile=fault_profile,
-                    settings=settings,
-                    use_real_osm=use_real_osm,
-                    use_live_feeds=live_feeds_enabled,
-                    kptcl_collector=kptcl_collector,
-                    weather_collector=weather_collector,
-                )
-            st.session_state[cache_key] = demo_db
-            st.session_state["_last_auto_tick_ts"] = datetime.now(timezone.utc).timestamp()
-        db = st.session_state[cache_key]
+    # Single Unified Dual-Write Storage Engine: MongoDB Atlas Primary + Always-Warm In-Memory Hot Backup
+    if live_reachable:
+        db_cache_key = f"_unified_atlas_db_{settings.mongodb_db}"
     else:
-        db = get_database(settings)
+        db_cache_key = f"_unified_ram_db_{fault_profile}_osm{int(use_real_osm)}_live{int(live_feeds_enabled)}"
+
+    if db_cache_key not in st.session_state:
+        spinner_txt = (
+            "Connecting MongoDB Atlas Primary & hydrating In-Memory Hot Backup..."
+            if live_reachable
+            else (
+                "Initializing In-Memory Hot Backup & polling live KPTCL SLDC (60s) + Open-Meteo (15m)..."
+                if live_feeds_enabled
+                else "Initializing In-Memory Hot Backup digital twin..."
+            )
+        )
+        with st.spinner(spinner_txt):
+            st.session_state[db_cache_key] = create_unified_mirrored_database(
+                settings,
+                live_reachable=live_reachable,
+                fault_profile=fault_profile,
+                use_real_osm=use_real_osm,
+                use_live_feeds=live_feeds_enabled,
+                kptcl_collector=kptcl_collector,
+                weather_collector=weather_collector,
+            )
+            st.session_state["_last_auto_tick_ts"] = datetime.now(timezone.utc).timestamp()
+
+    db = st.session_state[db_cache_key]
+    mirror_summary = db.mirror_health_summary(settings)
+    mirror_status = str(mirror_summary["mode_label"])
+
+    render_sidebar_brand(
+        brand_slot,
+        source_mode=source_mode,
+        live_reachable=bool(db.is_primary_active),
+        live_feeds_active=live_feeds_enabled,
+        mirror_status=mirror_status,
+    )
+    with storage_slot.container():
+        render_sidebar_storage_card(mirror_summary)
+
+    if db.failover_active and db.has_primary:
+        with reconnect_slot.container():
+            if st.button("Reconnect Atlas & Resync Backup", key="btn_sidebar_reconnect", width="stretch"):
+                resync_res = db.resync_mirror_to_primary(settings)
+                if resync_res.get("ok"):
+                    st.success(f"Reconnected Atlas & resynced {resync_res['total_pushed']} docs.")
+                    st.rerun()
+                else:
+                    st.warning(f"Atlas still unreachable: {resync_res.get('reason', 'timeout')}")
 
     can_trigger = can_trigger_live_actions(source_mode, live_reachable)
 
-    # Sidebar — Pipeline & Reset Baseline Controls
+    # Sidebar — Pipeline & Baseline Controls (immediately accessible above the fold)
     with st.sidebar:
-        st.space("small")
         st.markdown('<div class="adms-section-hdr">PIPELINE &amp; BASELINE</div>', unsafe_allow_html=True)
         window_minutes = st.slider("Risk Lookback Window (min)", min_value=30, max_value=240, value=90, step=15)
         if st.button(
@@ -302,7 +319,7 @@ def render_streamlit_app() -> None:
             disabled=not can_trigger,
             width="stretch",
         ):
-            with st.spinner("Polling KPTCL SLDC + Open-Meteo Bengaluru weather..."):
+            with st.spinner("Polling KPTCL SLDC + Open-Meteo Bengaluru weather (Dual-Write)..."):
                 sres = sync_live_grid_feeds_now(
                     db,
                     settings,
@@ -315,13 +332,13 @@ def render_streamlit_app() -> None:
                 st.session_state["_last_auto_tick_ts"] = datetime.now(timezone.utc).timestamp()
                 sd_txt = f"{sres['state_demand_mw']:,.0f} MW" if sres.get("state_demand_mw") is not None else "n/a"
                 f_txt = f"{sres['grid_freq_hz']:.2f} Hz" if sres.get("grid_freq_hz") is not None else "n/a"
-                st.success(f"Synced [{sres['feed_status']}]: {sd_txt} | {f_txt}")
+                st.success(f"Dual-Write Sync [{sres['feed_status']}]: {sd_txt} | {f_txt}")
                 st.rerun()
             else:
                 st.error(sres.get("error", "Live feed sync failed."))
 
         if st.button("Run Risk Pipeline", type="primary", disabled=not can_trigger, width="stretch"):
-            with st.spinner("Executing MongoDB risk assessment pipeline..."):
+            with st.spinner("Executing unified MongoDB + RAM backup risk pipeline..."):
                 outcome = trigger_risk_pipeline_safe(
                     db, settings, window_minutes=window_minutes, fault_profile=fault_profile
                 )
@@ -335,7 +352,7 @@ def render_streamlit_app() -> None:
             sim_scenario = st.selectbox("Scenario", options=["evening_peak_heatwave", "baseline"])
             sim_records = st.number_input("Records to Ingest", min_value=570, max_value=25000, value=3420, step=570)
             if st.button("Simulate Stress + Assess", disabled=not can_trigger, width="stretch"):
-                with st.spinner(f"Ingesting {int(sim_records):,} {sim_scenario} readings..."):
+                with st.spinner(f"Ingesting {int(sim_records):,} {sim_scenario} readings (Dual-Write)..."):
                     try:
                         assets = load_or_seed_topology(db, settings)
                         run = run_simulation_ingest(
@@ -369,12 +386,12 @@ def render_streamlit_app() -> None:
 
         with st.expander("Reset Demo Baseline", expanded=False):
             st.caption(
-                "Clears stale historical incidents and snapshots, refreshes Bengaluru substation "
-                "coordinates, resets control state to normal, and scores a clean baseline window."
+                "Clears stale historical incidents and snapshots in both Atlas and RAM Backup, refreshes "
+                "Bengaluru substation coordinates, resets control state to normal, and scores a clean baseline."
             )
             confirm_reset = st.checkbox("Confirm baseline reset", value=False, key="confirm_reset_demo_baseline")
             if st.button("Reset Demo Baseline", disabled=(not can_trigger) or (not confirm_reset), width="stretch"):
-                with st.spinner("Resetting control room to clean baseline..."):
+                with st.spinner("Resetting unified Atlas + RAM backup to clean baseline..."):
                     res = reset_demo_state(
                         db,
                         settings,
@@ -393,27 +410,33 @@ def render_streamlit_app() -> None:
                 )
                 st.rerun()
 
-    # Cold-start check & cascading sidebar topology filters (kept outside fragment so filters never flicker)
+    # Cold-start check & collapsible sidebar topology filters (kept outside fragment so filters never flicker)
     cold_start = get_cold_start_status(db, settings)
     if cold_start["is_cold_start"]:
-        render_adms_header(kpis=None, operator_name=operator_name, sync_utc_str="COLD START", source_mode=source_mode)
-        if source_mode == "Live MongoDB" and live_reachable:
+        render_adms_header(
+            kpis=None,
+            operator_name=operator_name,
+            sync_utc_str="COLD START",
+            source_mode=source_mode,
+            mirror_status=mirror_status,
+        )
+        if db.is_primary_active:
             with st.container(border=True):
-                st.markdown("#### ONE-CLICK LIVE MONGODB ATLAS INITIALIZATION")
+                st.markdown("#### ONE-CLICK LIVE MONGODB ATLAS + RAM BACKUP INITIALIZATION")
                 st.caption(
                     "Creates native MongoDB Time Series collection (`grid_telemetry`) & compound indexes, "
                     "seeds 6 real Bengaluru OSM KPTCL/BESCOM substations (60 assets), polls live KPTCL SLDC "
                     "(60s) + Open-Meteo Bengaluru weather (15m), executes native `$setWindowFields` + `$merge`, "
-                    "and computes `$graphLookup` cascading risk."
+                    "computes `$graphLookup` cascading risk, and mirrors every document into the RAM hot backup."
                 )
                 if st.button(
-                    "Initialize Live MongoDB Atlas (OSM Bengaluru + Live KPTCL + Time Series)",
+                    "Initialize Unified Atlas + RAM Backup (OSM Bengaluru + Live KPTCL + Time Series)",
                     type="primary",
                     key="btn_cold_start_atlas_init",
                 ):
                     with st.spinner(
                         "Initializing native MongoDB Time Series, seeding real Bengaluru OSM substations, "
-                        "polling live KPTCL SLDC + Open-Meteo, and running native risk pipeline..."
+                        "polling live KPTCL SLDC + Open-Meteo, and mirroring into RAM hot backup..."
                     ):
                         boot = bootstrap_live_atlas_database(
                             db,
@@ -429,7 +452,7 @@ def render_streamlit_app() -> None:
                     if boot.get("ok"):
                         st.session_state["_last_auto_tick_ts"] = datetime.now(timezone.utc).timestamp()
                         st.success(
-                            f"Live Atlas Ready ({boot['risk_mode']}, native_ts={boot['timeseries_native']}): "
+                            f"Unified Atlas + RAM Ready ({boot['risk_mode']}, native_ts={boot['timeseries_native']}): "
                             f"seeded {boot['assets_seeded']} Bengaluru assets, ingested {boot['telemetry_inserted']:,} docs, "
                             f"scored {boot['snapshots_written']} snapshots ({boot['elevated_upstream_assets']} cascading upstream)."
                         )
@@ -442,26 +465,42 @@ def render_streamlit_app() -> None:
     initial_frames = _load_dashboard_frames(db, settings, zone_type=None)
     initial_risk_df = initial_frames["risk_df"]
     if initial_risk_df.empty:
-        render_adms_header(kpis=None, operator_name=operator_name, sync_utc_str="NO SNAPSHOTS", source_mode=source_mode)
+        render_adms_header(
+            kpis=None,
+            operator_name=operator_name,
+            sync_utc_str="NO SNAPSHOTS",
+            source_mode=source_mode,
+            mirror_status=mirror_status,
+        )
         render_cold_start_guide(cold_start, source_mode)
         return
 
     with st.sidebar:
         st.space("small")
-        st.markdown('<div class="adms-section-hdr">TOPOLOGY FILTERS</div>', unsafe_allow_html=True)
         zone_opts = sorted(initial_risk_df["zone_type"].dropna().unique().tolist())
-        sel_zones = st.multiselect("Zone Type", options=zone_opts, default=zone_opts)
-
-        sub_pool = initial_risk_df[initial_risk_df["zone_type"].isin(sel_zones)] if sel_zones else initial_risk_df
-        sub_opts = sorted(sub_pool["substation_id"].dropna().unique().tolist())
-        sel_subs = st.multiselect("Substation ID", options=sub_opts, default=sub_opts)
-
-        fdr_pool = sub_pool[sub_pool["substation_id"].isin(sel_subs)] if sel_subs else sub_pool
-        fdr_opts = sorted(fdr_pool["feeder_id"].dropna().unique().tolist())
-        sel_feeders = st.multiselect("Feeder ID", options=fdr_opts, default=fdr_opts)
-
+        all_sub_opts = sorted(initial_risk_df["substation_id"].dropna().unique().tolist())
+        all_fdr_opts = sorted(initial_risk_df["feeder_id"].dropna().unique().tolist())
         lvl_opts = [lvl for lvl in RISK_LEVEL_ORDER if lvl in set(initial_risk_df["risk_level"])]
-        sel_levels = st.multiselect("Priority Tier", options=lvl_opts, default=lvl_opts, format_func=format_risk_badge)
+
+        with st.expander(
+            f"Topology Filters ({len(all_sub_opts)} Subs / {len(all_fdr_opts)} Feeders)",
+            expanded=False,
+        ):
+            sel_zones = st.multiselect("Zone Type", options=zone_opts, default=zone_opts)
+            sub_pool = initial_risk_df[initial_risk_df["zone_type"].isin(sel_zones)] if sel_zones else initial_risk_df
+            sub_opts = sorted(sub_pool["substation_id"].dropna().unique().tolist())
+            sel_subs = st.multiselect("Substation ID", options=sub_opts, default=sub_opts)
+
+            fdr_pool = sub_pool[sub_pool["substation_id"].isin(sel_subs)] if sel_subs else sub_pool
+            fdr_opts = sorted(fdr_pool["feeder_id"].dropna().unique().tolist())
+            sel_feeders = st.multiselect("Feeder ID", options=fdr_opts, default=fdr_opts)
+
+            sel_levels = st.multiselect(
+                "Priority Tier",
+                options=lvl_opts,
+                default=lvl_opts,
+                format_func=format_risk_badge,
+            )
 
     # Fragment-scoped live telemetry/KPI/tab body: polls on KPTCL SLDC's real 60s cadence without sidebar flicker
     run_every = refresh_interval_s if auto_refresh else None
@@ -496,9 +535,14 @@ def render_streamlit_app() -> None:
             sel_feeders=sel_feeders,
             sel_levels=sel_levels,
         )
+        active_mirror_status = str(db.mirror_health_summary(settings)["mode_label"])
         if filtered_risk.empty:
             render_adms_header(
-                kpis=None, operator_name=operator_name, sync_utc_str="FILTERED EMPTY", source_mode=source_mode
+                kpis=None,
+                operator_name=operator_name,
+                sync_utc_str="FILTERED EMPTY",
+                source_mode=source_mode,
+                mirror_status=active_mirror_status,
             )
             st.warning("No grid assets match the active topology filters.")
             return
@@ -523,6 +567,7 @@ def render_streamlit_app() -> None:
             sync_utc_str=sync_utc_str,
             source_mode=source_mode,
             feed_status=str(provenance.get("feed_status", "")),
+            mirror_status=active_mirror_status,
         )
 
         tab_l1, tab_l2, tab_l3, tab_l4 = st.tabs(
