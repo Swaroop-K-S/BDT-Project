@@ -481,7 +481,7 @@ def render_tab_l1_overview(
                 line_dash="dash",
                 line_color="#DC2626",
                 annotation_text="P1 Crit (80)",
-                annotation_position="bottom right",
+                annotation_position="bottom left",
                 annotation_font=dict(size=10, color="#FCA5A5"),
             )
             fig_zone.update_layout(barmode="group", bargap=0.26, bargroupgap=0.14)
@@ -545,7 +545,7 @@ def render_tab_l1_overview(
 
         with col_wx:
             with st.container(border=True):
-                wx_meta = f"OPEN-METEO // {str(provenance.get('weather_status', 'CACHED')).upper()} ({len(wx_by_sub)} STNS)"
+                wx_meta = f"OPEN-METEO // {len(wx_by_sub)} STNS"
                 render_panel_header("BENGALURU SUBSTATION WEATHER VS. THERMAL", wx_meta)
                 if wx_by_sub:
                     sub_oil_peak = (
@@ -877,7 +877,7 @@ def render_tab_l2_diagnostics(
                 line_dash="dash",
                 line_color="#DC2626",
                 annotation_text="P1 (80)",
-                annotation_position="top",
+                annotation_position="top right",
                 annotation_font=dict(size=10, color="#FCA5A5"),
             )
             fig_sub.add_vline(
@@ -885,7 +885,7 @@ def render_tab_l2_diagnostics(
                 line_dash="dot",
                 line_color="#EA580C",
                 annotation_text="P2 (65)",
-                annotation_position="top",
+                annotation_position="top left",
                 annotation_font=dict(size=10, color="#FDBA74"),
             )
             apply_isa101_chart_layout(
@@ -1445,7 +1445,7 @@ def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
     render_kpi_grid(
         [
             {
-                "label": "Telemetry Documents",
+                "label": "Telemetry Docs",
                 "value": f"{ts_stats.get('documents', 0):,}",
                 "sub": b_lbl,
                 "tone": "accent",
@@ -1459,7 +1459,7 @@ def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
                 "bar_pct": min(100.0, (100.0 / ratio_val) if (ratio_val and ratio_val > 0) else 50.0),
             },
             {
-                "label": "TS Compression Ratio",
+                "label": "TS Compression",
                 "value": f"{ratio_val:.2f}x" if ratio_val is not None else "n/a",
                 "sub": f"Indexes: {human_bytes(ts_stats.get('index_size_bytes'))}",
                 "tone": "accent" if (ratio_val or 0) >= 1.2 else "normal",
@@ -1499,8 +1499,8 @@ def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
             mh_col, mb1, mb2 = st.columns([3.0, 1.15, 1.15])
             with mh_col:
                 render_panel_header(
-                    "UNIFIED DUAL-WRITE // MONGODB ATLAS + IN-MEMORY HOT BACKUP",
-                    f"{ms['mode_label']} // SYNC {sync_str}",
+                    "UNIFIED DUAL-WRITE // ATLAS + RAM BACKUP",
+                    f"{ms['mode_label']} // {sync_str}",
                     meta_tone="ok" if ms["primary_active"] else "watch",
                 )
             if mb1.button(
