@@ -170,14 +170,14 @@ def render_external_telemetry_strip(provenance: dict[str, Any]) -> None:
     feed_ts_str = feed_ts.strftime("%H:%M:%S UTC") if feed_ts else "LOCAL CACHE"
     kptcl_st = str(provenance.get("kptcl_status", status_txt)).upper()
     wx_st = str(provenance.get("weather_status", status_txt)).upper()
-    feed_sub = f"SLDC:{kptcl_st} | WX:{wx_st}"
+    feed_sub = f"SLDC:{kptcl_st} (60s) | WX:{wx_st} (15m)"
 
     st.markdown(
         f"""
         <div class="adms-ext-bar {bar_cls}">
             <div class="adms-ext-bar-hdr">
-                <span class="adms-ext-tag"><span class="{beacon_cls}"></span>LIVE EXTERNAL TELEMETRY // KPTCL SLDC + OPEN-METEO</span>
-                <span class="adms-ext-topo">TOPOLOGY: {html.escape(topo_txt)} | SYNC: {html.escape(feed_ts_str)}</span>
+                <span class="adms-ext-tag"><span class="{beacon_cls}"></span>LIVE EXTERNAL TELEMETRY // KPTCL SLDC (60S) + OPEN-METEO (15M)</span>
+                <span class="adms-ext-topo">TOPOLOGY: {html.escape(topo_txt)} | LAST SYNC: {html.escape(feed_ts_str)}</span>
             </div>
             <div class="adms-ext-grid">
                 <div class="adms-ext-cell">

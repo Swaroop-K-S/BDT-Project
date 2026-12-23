@@ -35,6 +35,7 @@ from src.ui.data import (
     build_feeder_rollup_df,
     can_trigger_live_actions,
     compute_kpis,
+    create_live_feed_collectors,
     get_cold_start_status,
     get_live_collection_stats,
     is_mongodb_uri_configured,
@@ -42,6 +43,7 @@ from src.ui.data import (
     load_benchmark_report_json,
     load_benchmark_report_markdown,
     load_external_provenance,
+    load_kptcl_history_df,
     reset_demo_state,
     send_test_ntfy_alert,
     sync_live_grid_feeds_now,
@@ -72,6 +74,7 @@ __all__ = [
     "build_feeder_rollup_df",
     "can_trigger_live_actions",
     "compute_kpis",
+    "create_live_feed_collectors",
     "format_incident_badge",
     "format_risk_badge",
     "get_cold_start_status",
@@ -81,6 +84,7 @@ __all__ = [
     "load_benchmark_report_json",
     "load_benchmark_report_markdown",
     "load_external_provenance",
+    "load_kptcl_history_df",
     "render_streamlit_app",
     "reset_demo_state",
     "send_test_ntfy_alert",
@@ -229,13 +233,23 @@ def render_streamlit_app() -> None:
             index=0,
         )
         operator_name = st.text_input("Operator ID", value="shift-lead-01")
-        auto_refresh = st.toggle("Live Auto-Refresh", value=False)
-        refresh_interval_s = st.select_slider(
-            "Polling Interval (s)",
-            options=[5, 10, 15, 30],
-            value=10,
-            disabled=not auto_refresh,
+        auto_refresh = st.toggle(
+            "Auto-Sync (KPTCL 60s Cadence)",
+            value=True,
+            help="Automatically polls KPTCL SLDC on its real 60-second SCADA web publish cycle (Open-Meteo refreshes every 15 min).",
         )
+        refresh_interval_s = st.select_slider(
+            "Upstream Poll Cadence (s)",
+            options=[60, 120, 300],
+            value=60,
+            disabled=not auto_refresh,
+            help="Matches KPTCL SLDC's authentic 60s refresh schedule (no synthetic 1s interpolation).",
+        )
+
+    collector_key = f"_live_collectors_offline{int(not live_feeds_enabled)}"
+    if collector_key not in st.session_state:
+        st.session_state[collector_key] = create_live_feed_collectors(offline_only=not live_feeds_enabled)
+    kptcl_collector, weather_collector = st.session_state[collector_key]
 
     if source_mode == "Live MongoDB" and not live_reachable:
         render_adms_header(
@@ -252,7 +266,7 @@ def render_streamlit_app() -> None:
         cache_key = f"demo_db_{fault_profile}_osm{int(use_real_osm)}_live{int(live_feeds_enabled)}"
         if cache_key not in st.session_state:
             spinner_txt = (
-                "Initializing Bengaluru OSM grid & polling live KPTCL SLDC + Open-Meteo weather..."
+                "Initializing Bengaluru OSM grid & polling live KPTCL SLDC (60s) + Open-Meteo (15m)..."
                 if live_feeds_enabled
                 else "Initializing Bengaluru in-memory digital twin..."
             )
@@ -262,8 +276,11 @@ def render_streamlit_app() -> None:
                     settings=settings,
                     use_real_osm=use_real_osm,
                     use_live_feeds=live_feeds_enabled,
+                    kptcl_collector=kptcl_collector,
+                    weather_collector=weather_collector,
                 )
             st.session_state[cache_key] = demo_db
+            st.session_state["_last_auto_tick_ts"] = datetime.now(timezone.utc).timestamp()
         db = st.session_state[cache_key]
     else:
         db = get_database(settings)
@@ -282,8 +299,16 @@ def render_streamlit_app() -> None:
             width="stretch",
         ):
             with st.spinner("Polling KPTCL SLDC + Open-Meteo Bengaluru weather..."):
-                sres = sync_live_grid_feeds_now(db, settings, offline_only=not live_feeds_enabled)
+                sres = sync_live_grid_feeds_now(
+                    db,
+                    settings,
+                    offline_only=not live_feeds_enabled,
+                    kptcl_collector=kptcl_collector,
+                    weather_collector=weather_collector,
+                    force_refresh=True,
+                )
             if sres.get("ok"):
+                st.session_state["_last_auto_tick_ts"] = datetime.now(timezone.utc).timestamp()
                 sd_txt = f"{sres['state_demand_mw']:,.0f} MW" if sres.get("state_demand_mw") is not None else "n/a"
                 f_txt = f"{sres['grid_freq_hz']:.2f} Hz" if sres.get("grid_freq_hz") is not None else "n/a"
                 st.success(f"Synced [{sres['feed_status']}]: {sd_txt} | {f_txt}")
@@ -354,7 +379,10 @@ def render_streamlit_app() -> None:
                         updated_by=operator_name,
                         use_real_osm=use_real_osm,
                         use_live_feeds=live_feeds_enabled,
+                        kptcl_collector=kptcl_collector,
+                        weather_collector=weather_collector,
                     )
+                st.session_state["_last_auto_tick_ts"] = datetime.now(timezone.utc).timestamp()
                 st.success(
                     f"Baseline restored: cleared {res['incidents_cleared']} incidents and "
                     f"{res['snapshots_cleared']} snapshots; refreshed {res['assets_refreshed']} assets."
@@ -392,17 +420,26 @@ def render_streamlit_app() -> None:
         lvl_opts = [lvl for lvl in RISK_LEVEL_ORDER if lvl in set(initial_risk_df["risk_level"])]
         sel_levels = st.multiselect("Priority Tier", options=lvl_opts, default=lvl_opts, format_func=format_risk_badge)
 
-    # Fragment-scoped live telemetry/KPI/tab body: updates smoothly without flickering the sidebar
+    # Fragment-scoped live telemetry/KPI/tab body: polls on KPTCL SLDC's real 60s cadence without sidebar flicker
     run_every = refresh_interval_s if auto_refresh else None
 
     @st.fragment(run_every=run_every)
     def _render_live_control_room_body() -> None:
         if auto_refresh and can_trigger:
-            now_mono = datetime.now(timezone.utc).timestamp()
-            last_tick = float(st.session_state.get("_last_auto_tick_ts", 0.0))
-            if (now_mono - last_tick) >= max(4.0, float(refresh_interval_s) - 0.5):
-                sync_live_grid_feeds_now(db, settings, offline_only=not live_feeds_enabled)
-                st.session_state["_last_auto_tick_ts"] = now_mono
+            now_ts = datetime.now(timezone.utc).timestamp()
+            last_tick = float(st.session_state.get("_last_auto_tick_ts", now_ts))
+            if "_last_auto_tick_ts" not in st.session_state:
+                st.session_state["_last_auto_tick_ts"] = now_ts
+            elif (now_ts - last_tick) >= max(55.0, float(refresh_interval_s) - 2.0):
+                sync_live_grid_feeds_now(
+                    db,
+                    settings,
+                    offline_only=not live_feeds_enabled,
+                    kptcl_collector=kptcl_collector,
+                    weather_collector=weather_collector,
+                    force_refresh=False,
+                )
+                st.session_state["_last_auto_tick_ts"] = now_ts
 
         frames = _load_dashboard_frames(db, settings, zone_type=None)
         risk_df = frames["risk_df"]
@@ -466,6 +503,8 @@ def render_streamlit_app() -> None:
                 source_mode=source_mode,
                 can_trigger=can_trigger,
                 live_feeds_enabled=live_feeds_enabled,
+                kptcl_collector=kptcl_collector,
+                weather_collector=weather_collector,
             )
         with tab_l2:
             render_tab_l2_diagnostics(

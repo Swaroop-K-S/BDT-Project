@@ -30,7 +30,11 @@ from src.db.connection import (
     get_telemetry_collection,
     get_topology_collection,
 )
-from src.ingest.live_grid_feeds import collect_live_grid_feeds
+from src.ingest.live_grid_feeds import (
+    KptclSldcCollector,
+    OpenMeteoWeatherCollector,
+    collect_live_grid_feeds,
+)
 from src.ingest.osm_topology import (
     build_osm_hierarchical_topology,
     fetch_osm_bengaluru_substations,
@@ -45,6 +49,23 @@ from src.risk.risk_runner import run_risk_pipeline
 from src.ui.styles import format_incident_badge, format_risk_badge
 
 logger = get_logger(__name__)
+
+KPTCL_POLL_INTERVAL_SECONDS = 60.0
+OPEN_METEO_POLL_INTERVAL_SECONDS = 900.0
+
+
+def create_live_feed_collectors(*, offline_only: bool = False) -> tuple[KptclSldcCollector, OpenMeteoWeatherCollector]:
+    """Create session-scoped collectors honoring authentic upstream cadences (KPTCL 60s, Open-Meteo 15m)."""
+    return (
+        KptclSldcCollector(
+            poll_interval_seconds=KPTCL_POLL_INTERVAL_SECONDS,
+            offline_only=offline_only,
+        ),
+        OpenMeteoWeatherCollector(
+            ttl_seconds=OPEN_METEO_POLL_INTERVAL_SECONDS,
+            offline_only=offline_only,
+        ),
+    )
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _TIER_TO_LEVEL: dict[str, str] = {
@@ -176,12 +197,14 @@ def build_demo_database(
     *,
     use_real_osm: bool = False,
     use_live_feeds: bool = False,
+    kptcl_collector: KptclSldcCollector | None = None,
+    weather_collector: OpenMeteoWeatherCollector | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Spin up an in-memory mongomock database populated with a full risk pipeline run.
 
     When ``use_real_osm=True``, anchors topology to real Bengaluru KPTCL/BESCOM OSM substations.
-    When ``use_live_feeds=True``, polls live KPTCL SLDC and Open-Meteo Bengaluru weather and
-    grounds telemetry/provenance in those live external feeds (falling back cleanly if offline).
+    When ``use_live_feeds=True``, polls live KPTCL SLDC (60s SCADA cadence) and Open-Meteo
+    Bengaluru weather (15m cadence) and grounds telemetry/provenance in those live external feeds.
     """
     import mongomock
 
@@ -202,6 +225,8 @@ def build_demo_database(
                 db,
                 assets,
                 settings=cfg,
+                kptcl_collector=kptcl_collector,
+                weather_collector=weather_collector,
                 now=end_time,
                 offline_only=False,
             )
@@ -250,6 +275,8 @@ def reset_demo_state(
     updated_by: str = "control-room",
     use_real_osm: bool = False,
     use_live_feeds: bool = False,
+    kptcl_collector: KptclSldcCollector | None = None,
+    weather_collector: OpenMeteoWeatherCollector | None = None,
 ) -> dict[str, Any]:
     """Clear stale incidents & snapshots, refresh Bengaluru topology, and run a clean baseline."""
     initialize_collections(db, settings)
@@ -272,7 +299,15 @@ def reset_demo_state(
     live_bundle = None
     if use_live_feeds:
         try:
-            live_bundle = collect_live_grid_feeds(db, assets, settings=settings, now=now, offline_only=False)
+            live_bundle = collect_live_grid_feeds(
+                db,
+                assets,
+                settings=settings,
+                kptcl_collector=kptcl_collector,
+                weather_collector=weather_collector,
+                now=now,
+                offline_only=False,
+            )
         except Exception as exc:
             logger.warning("Live external feed fetch failed during reset", extra={"reason": str(exc)})
 
@@ -316,9 +351,17 @@ def sync_live_grid_feeds_now(
     settings: GridSettings,
     *,
     offline_only: bool = False,
+    kptcl_collector: KptclSldcCollector | None = None,
+    weather_collector: OpenMeteoWeatherCollector | None = None,
+    force_refresh: bool = False,
 ) -> dict[str, Any]:
-    """Poll fresh KPTCL SLDC + Open-Meteo Bengaluru feeds and execute one live hybrid risk cycle."""
+    """Poll KPTCL SLDC (60s cadence) + Open-Meteo (15m cadence) and run one live hybrid risk cycle."""
     try:
+        if force_refresh:
+            if kptcl_collector is not None:
+                kptcl_collector.clear_cache()
+            if weather_collector is not None:
+                weather_collector.clear_cache()
         assets = ensure_realtime_bootstrap(db, settings)
         cycle = run_realtime_cycle(
             db,
@@ -326,6 +369,8 @@ def sync_live_grid_feeds_now(
             settings=settings,
             window_minutes=1,
             mode="live_hybrid",
+            kptcl_collector=kptcl_collector,
+            weather_collector=weather_collector,
             offline_only=offline_only,
         )
         ext = cycle.get("external_feeds") or {}
@@ -348,6 +393,43 @@ def sync_live_grid_feeds_now(
             "feed_status": "ERROR",
             "error": f"{type(exc).__name__}: {exc}",
         }
+
+
+def load_kptcl_history_df(db: Any, settings: GridSettings, *, limit: int = 120) -> Any:
+    """Return genuine chronological KPTCL SLDC snapshots stored in external_grid_feeds."""
+    import pandas as pd
+
+    existing = set(db.list_collection_names())
+    if settings.external_feeds_collection not in existing:
+        return pd.DataFrame()
+    docs = list(
+        get_external_feeds_collection(db, settings)
+        .find({"source": "kptcl_sldc"}, {"_id": 0})
+        .sort("timestamp", -1)
+        .limit(max(1, int(limit)))
+    )
+    if not docs:
+        return pd.DataFrame()
+    docs.reverse()
+    rows: list[dict[str, Any]] = []
+    for d in docs:
+        p = d.get("payload") or {}
+        if not isinstance(p, dict):
+            continue
+        rows.append(
+            {
+                "timestamp": d.get("timestamp"),
+                "status": str(d.get("status", "CACHED")).upper(),
+                "state_demand_mw": float(p["state_demand_mw"]) if p.get("state_demand_mw") is not None else None,
+                "bescom_mw": float(p["bescom_mw"]) if p.get("bescom_mw") is not None else None,
+                "ncep_renewables_mw": float(p["ncep_renewables_mw"]) if p.get("ncep_renewables_mw") is not None else None,
+                "grid_freq_hz": float(p["grid_freq_hz"]) if p.get("grid_freq_hz") is not None else None,
+                "ui_deviation_mw": float(p["ui_deviation_mw"]) if p.get("ui_deviation_mw") is not None else None,
+            }
+        )
+    if not rows:
+        return pd.DataFrame()
+    return pd.DataFrame(rows).dropna(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
 
 
 def send_test_ntfy_alert(
@@ -1131,6 +1213,8 @@ def execute_control_action(
     target_feeder: str | None,
     operator_name: str,
     offline_only: bool = False,
+    kptcl_collector: KptclSldcCollector | None = None,
+    weather_collector: OpenMeteoWeatherCollector | None = None,
 ) -> dict[str, Any]:
     """Persist grid_control_state and run one immediate live_hybrid realtime cycle."""
     set_control_state(
@@ -1147,5 +1231,7 @@ def execute_control_action(
         settings=settings,
         window_minutes=1,
         mode="live_hybrid",
+        kptcl_collector=kptcl_collector,
+        weather_collector=weather_collector,
         offline_only=offline_only,
     )

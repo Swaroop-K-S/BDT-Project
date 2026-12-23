@@ -548,4 +548,22 @@ def test_real_osm_demo_bootstrap_and_live_feed_sync(settings: GridSettings) -> N
     assert isinstance(prov["weather_by_substation"], dict) and len(prov["weather_by_substation"]) >= 6
     assert isinstance(prov["substation_names"], dict) and len(prov["substation_names"]) >= 6
 
+    k_coll, w_coll = dashboard.create_live_feed_collectors(offline_only=True)
+    assert k_coll.poll_interval_seconds == 60.0
+    assert w_coll.ttl_seconds == 900.0
+
+    sync_res_2 = dashboard.sync_live_grid_feeds_now(
+        demo_db,
+        settings,
+        offline_only=True,
+        kptcl_collector=k_coll,
+        weather_collector=w_coll,
+        force_refresh=True,
+    )
+    assert sync_res_2["ok"] is True
+    hist_df = dashboard.load_kptcl_history_df(demo_db, settings)
+    assert len(hist_df) >= 2
+    assert {"timestamp", "state_demand_mw", "bescom_mw", "grid_freq_hz"}.issubset(hist_df.columns)
+
+
 

@@ -29,6 +29,7 @@ from src.ui.data import (
     load_asset_telemetry_df,
     load_benchmark_report_json,
     load_benchmark_report_markdown,
+    load_kptcl_history_df,
     send_test_ntfy_alert,
     sync_live_grid_feeds_now,
 )
@@ -65,11 +66,14 @@ def render_tab_l1_overview(
     source_mode: str,
     can_trigger: bool,
     live_feeds_enabled: bool = True,
+    kptcl_collector: Any = None,
+    weather_collector: Any = None,
 ) -> None:
     """Render L1 // SYSTEM OVERVIEW: external telemetry bar, 6 KPIs, dispatch, map, live grid mix & leaderboard."""
     import pandas as pd
     import plotly.express as px
     import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
     import streamlit as st
 
     render_external_telemetry_strip(provenance)
@@ -189,7 +193,14 @@ def render_tab_l1_overview(
         )
         if d_sync.button("Sync Live Feeds", key="btn_sync_live_feeds", disabled=not can_trigger, width="stretch"):
             with st.spinner("Polling KPTCL SLDC + Open-Meteo Bengaluru weather & running hybrid cycle..."):
-                sres = sync_live_grid_feeds_now(db, settings, offline_only=use_offline_only)
+                sres = sync_live_grid_feeds_now(
+                    db,
+                    settings,
+                    offline_only=use_offline_only,
+                    kptcl_collector=kptcl_collector,
+                    weather_collector=weather_collector,
+                    force_refresh=True,
+                )
             if sres.get("ok"):
                 sd_txt = f"{sres['state_demand_mw']:,.0f} MW" if sres.get("state_demand_mw") is not None else "n/a"
                 f_txt = f"{sres['grid_freq_hz']:.2f} Hz" if sres.get("grid_freq_hz") is not None else "n/a"
@@ -219,6 +230,8 @@ def render_tab_l1_overview(
                     target_feeder=target_feeder,
                     operator_name=operator_name,
                     offline_only=use_offline_only,
+                    kptcl_collector=kptcl_collector,
+                    weather_collector=weather_collector,
                 )
             st.session_state["l1_dispatch_feedback"] = {
                 "tone": "critical",
@@ -236,6 +249,8 @@ def render_tab_l1_overview(
                     target_feeder=target_feeder,
                     operator_name=operator_name,
                     offline_only=use_offline_only,
+                    kptcl_collector=kptcl_collector,
+                    weather_collector=weather_collector,
                 )
             st.session_state["l1_dispatch_feedback"] = {
                 "tone": "ok",
@@ -253,6 +268,8 @@ def render_tab_l1_overview(
                     target_feeder=None,
                     operator_name=operator_name,
                     offline_only=use_offline_only,
+                    kptcl_collector=kptcl_collector,
+                    weather_collector=weather_collector,
                 )
             st.session_state["l1_dispatch_feedback"] = {
                 "tone": "ok",
@@ -563,6 +580,62 @@ def render_tab_l1_overview(
                         st.info("No per-substation weather points available yet.")
                 else:
                     st.info("Click Sync Live Feeds to fetch live Open-Meteo Bengaluru substation temperatures.")
+
+        kptcl_hist = load_kptcl_history_df(db, settings, limit=120)
+        if len(kptcl_hist) >= 2:
+            st.space("small")
+            with st.container(border=True):
+                render_panel_header(
+                    "LIVE KPTCL SLDC UPSTREAM TREND (AUTHENTIC 60S POLLS)",
+                    f"{len(kptcl_hist)} GENUINE POLLS RECORDED // NO SYNTHETIC INTERPOLATION",
+                )
+                fig_kh = make_subplots(specs=[[{"secondary_y": True}]])
+                if kptcl_hist["state_demand_mw"].notna().any():
+                    fig_kh.add_trace(
+                        go.Scatter(
+                            x=kptcl_hist["timestamp"],
+                            y=kptcl_hist["state_demand_mw"],
+                            mode="lines+markers",
+                            name="Karnataka Demand (MW)",
+                            line=dict(color="#38BDF8", width=2.0),
+                            marker=dict(size=6),
+                        ),
+                        secondary_y=False,
+                    )
+                if kptcl_hist["bescom_mw"].notna().any():
+                    fig_kh.add_trace(
+                        go.Scatter(
+                            x=kptcl_hist["timestamp"],
+                            y=kptcl_hist["bescom_mw"],
+                            mode="lines+markers",
+                            name="BESCOM Load (MW)",
+                            line=dict(color="#EA580C", width=2.0),
+                            marker=dict(size=6),
+                        ),
+                        secondary_y=False,
+                    )
+                if kptcl_hist["grid_freq_hz"].notna().any():
+                    fig_kh.add_trace(
+                        go.Scatter(
+                            x=kptcl_hist["timestamp"],
+                            y=kptcl_hist["grid_freq_hz"],
+                            mode="lines+markers",
+                            name="Grid Frequency (Hz)",
+                            line=dict(color="#10B981", width=1.8, dash="dot"),
+                            marker=dict(size=5),
+                        ),
+                        secondary_y=True,
+                    )
+                apply_isa101_chart_layout(fig_kh, yaxis_title="Utility Load (MW)", height=235)
+                fig_kh.update_yaxes(title_text="Utility Load (MW)", secondary_y=False, gridcolor="#1E293B")
+                fig_kh.update_yaxes(title_text="Frequency (Hz)", secondary_y=True, showgrid=False)
+                st.plotly_chart(fig_kh, width="stretch", config=PLOTLY_CONFIG)
+        else:
+            st.caption(
+                "Upstream Cadence Policy: KPTCL SLDC publishes real Karnataka SCADA updates every 60s "
+                "(meta refresh=60); Open-Meteo updates Bengaluru weather every 15m. "
+                "Genuine upstream trend chart populates automatically from poll #2 onward."
+            )
 
     st.space("small")
 
