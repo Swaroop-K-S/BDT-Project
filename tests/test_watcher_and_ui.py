@@ -566,4 +566,34 @@ def test_real_osm_demo_bootstrap_and_live_feed_sync(settings: GridSettings) -> N
     assert {"timestamp", "state_demand_mw", "bescom_mw", "grid_freq_hz"}.issubset(hist_df.columns)
 
 
+def test_bootstrap_live_atlas_and_cascading_risk_ui(mock_db: Any, settings: GridSettings) -> None:
+    from src.ui import dashboard
+
+    boot = dashboard.bootstrap_live_atlas_database(
+        mock_db,
+        settings,
+        fault_profile="mixed_stress",
+        duration_minutes=15,
+        use_real_osm=True,
+        use_live_feeds=False,
+    )
+    assert boot["ok"] is True
+    assert boot["assets_seeded"] == 60
+    assert boot["snapshots_written"] == 60
+    assert boot["elevated_upstream_assets"] >= 1
+
+    frames = dashboard._load_dashboard_frames(mock_db, settings, zone_type=None)
+    risk_df = frames["risk_df"]
+    assert {"local_risk_score", "cascading_risk_score", "cascading_delta", "cascading_contributors"}.issubset(
+        risk_df.columns
+    )
+    assert (risk_df["cascading_delta"] > 0).any()
+
+    stats = dashboard.get_live_collection_stats(mock_db, settings)
+    assert "server_version" in stats
+    assert "external_feeds_count" in stats
+    assert len(stats["collections"]) == 5
+
+
+
 

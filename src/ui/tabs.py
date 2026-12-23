@@ -30,6 +30,7 @@ from src.ui.data import (
     load_benchmark_report_json,
     load_benchmark_report_markdown,
     load_kptcl_history_df,
+    run_live_atlas_explain_profiler,
     send_test_ntfy_alert,
     sync_live_grid_feeds_now,
 )
@@ -660,6 +661,7 @@ def render_tab_l1_overview(
                     "substation_id",
                     "risk_badge",
                     "risk_score",
+                    "cascading_risk_score",
                     "max_utilization_pct",
                     "max_oil_temp_c",
                     "breaker_trips",
@@ -686,7 +688,10 @@ def render_tab_l1_overview(
                     "substation_id": st.column_config.TextColumn("Substation", width="small"),
                     "risk_badge": st.column_config.TextColumn("Priority", width="medium"),
                     "risk_score": st.column_config.ProgressColumn(
-                        "Risk Score", min_value=0.0, max_value=100.0, format="%.1f"
+                        "Local Risk", min_value=0.0, max_value=100.0, format="%.1f"
+                    ),
+                    "cascading_risk_score": st.column_config.ProgressColumn(
+                        "Cascading Risk", min_value=0.0, max_value=100.0, format="%.1f"
                     ),
                     "max_utilization_pct": st.column_config.ProgressColumn(
                         "Peak Load %", min_value=0.0, max_value=150.0, format="%.1f%%"
@@ -837,6 +842,18 @@ def render_tab_l2_diagnostics(
             st.markdown("**Triggered Telemetry Signals**")
             for reason in asset_info["triggered_reasons_list"]:
                 st.markdown(f"- `{reason}`")
+            casc_score = float(asset_info.get("cascading_risk_score", asset_info["risk_score"]))
+            casc_delta = float(asset_info.get("cascading_delta", 0.0))
+            contribs = asset_info.get("cascading_contributors") or []
+            if casc_delta > 0.0 or contribs:
+                st.space("small")
+                st.markdown(
+                    f"**Upstream Cascading Contagion (`$graphLookup`):** "
+                    f"`{casc_score:.1f}/100` (`+{casc_delta:.1f}` above local `{asset_info['risk_score']:.1f}`)"
+                )
+                for c in contribs[:3]:
+                    if isinstance(c, dict) and c.get("asset_id"):
+                        st.markdown(f"- Downstream contributor `{c['asset_id']}` -> `{c.get('propagated_score', 0):.1f}`")
 
     st.space("small")
 
@@ -1285,8 +1302,9 @@ def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
 
     mode_note = "LIVE COLLSTATS / DBSTATS" if stats["is_live_collstats"] else "ESTIMATED (IN-MEMORY DEMO)"
     st.caption(
-        f"Telemetry Storage Engine: {mode_note}  |  Database: {settings.mongodb_db}  |  "
-        f"Stream Mode: {stats['change_stream_status']}"
+        f"Server: {stats.get('server_version', 'MongoDB')}  |  Storage Engine: {mode_note}  |  "
+        f"Database: {settings.mongodb_db}  |  Stream Mode: {stats['change_stream_status']}  |  "
+        f"External Feed Snapshots: {stats.get('external_feeds_count', 0):,}"
     )
 
     ratio_val = ts_stats.get("compression_ratio")
@@ -1336,7 +1354,7 @@ def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
                 "label": "Active Indexes & Stream",
                 "value": f"{stats['total_active_indexes']:,} IDX",
                 "sub": "REPLICA SET" if "NATIVE" in stats["change_stream_status"] else "POLL FALLBACK",
-                "tone": "normal",
+                "tone": "accent" if "NATIVE" in stats["change_stream_status"] else "normal",
                 "bar_pct": 100.0,
             },
         ]
@@ -1362,6 +1380,31 @@ def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
         st.dataframe(pd.DataFrame(coll_rows), width="stretch", hide_index=True)
 
     st.space("small")
+
+    if stats["is_live_collstats"]:
+        with st.container(border=True):
+            eh_col, eb_col = st.columns([3.8, 1.4])
+            with eh_col:
+                render_panel_header(
+                    "LIVE MONGODB ATLAS QUERY PLAN PROFILER",
+                    f"EXPLAIN('EXECUTIONSTATS') // {stats.get('server_version', 'MONGODB')}",
+                )
+            if eb_col.button("Run Live explain() Profiler", key="btn_l4_live_explain", width="stretch"):
+                with st.spinner("Executing live explain('executionStats') against MongoDB Atlas..."):
+                    st.session_state["l4_live_explain_result"] = run_live_atlas_explain_profiler(db, settings)
+            live_exp = st.session_state.get("l4_live_explain_result")
+            if isinstance(live_exp, dict):
+                if live_exp.get("ok") and live_exp.get("rows"):
+                    st.dataframe(pd.DataFrame(live_exp["rows"]), width="stretch", hide_index=True)
+                elif live_exp.get("error"):
+                    st.warning(f"Live explain() unavailable: {live_exp['error']}")
+            else:
+                st.caption(
+                    "Click Run Live explain() Profiler to inspect real-time IXSCAN stages, "
+                    "docs examined, and execution latency directly on your connected MongoDB cluster."
+                )
+
+        st.space("small")
 
     if comparisons:
         with st.container(border=True):

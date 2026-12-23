@@ -45,6 +45,7 @@ from src.ingest.simulator import (
     ingest_telemetry_batches,
 )
 from src.logging_utils import get_logger
+from src.risk.cascading_risk import propagate_cascading_risk
 from src.risk.risk_runner import run_risk_pipeline
 from src.ui.styles import format_incident_badge, format_risk_badge
 
@@ -258,11 +259,106 @@ def build_demo_database(
         mode="python_fallback",
         settings=cfg,
     )
+    casc_summary = _safe_propagate_cascading(db, cfg)
     return db, {
         "aggregation": risk_summary,
         "incidents": risk_summary.get("incidents", {}),
+        "cascading": casc_summary,
         "live_feed_status": live_bundle.overall_status if live_bundle is not None else "OFFLINE",
     }
+
+
+def _safe_propagate_cascading(db: Any, settings: GridSettings) -> dict[str, Any]:
+    """Run hierarchical cascading risk propagation safely without breaking caller workflows."""
+    try:
+        return propagate_cascading_risk(db, persist=True, settings=settings)
+    except Exception as exc:
+        logger.warning("Cascading risk propagation skipped", extra={"reason": str(exc)})
+        return {"evaluated_assets": 0, "elevated_upstream_assets": 0, "persisted": False}
+
+
+def bootstrap_live_atlas_database(
+    db: Any,
+    settings: GridSettings,
+    *,
+    fault_profile: FaultProfile = "mixed_stress",
+    duration_minutes: int = 30,
+    use_real_osm: bool = True,
+    use_live_feeds: bool = True,
+    updated_by: str = "control-room",
+    kptcl_collector: KptclSldcCollector | None = None,
+    weather_collector: OpenMeteoWeatherCollector | None = None,
+) -> dict[str, Any]:
+    """Initialize native MongoDB Time Series collections, real OSM Bengaluru topology, live feeds, and risk snapshots."""
+    try:
+        init_res = initialize_collections(db, settings)
+        now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+        assets = _build_ui_topology(use_real_osm=use_real_osm, seed=42, as_of=now)
+        seed_topology(db, assets, settings)
+        seed_oncall_contacts(db, generate_oncall_contacts(assets, settings, as_of=now), settings)
+        set_control_state(
+            db,
+            scenario_mode="normal",
+            target_feeder_id=None,
+            updated_by=updated_by,
+            settings=settings,
+        )
+
+        live_bundle = None
+        if use_live_feeds:
+            try:
+                live_bundle = collect_live_grid_feeds(
+                    db,
+                    assets,
+                    settings=settings,
+                    kptcl_collector=kptcl_collector,
+                    weather_collector=weather_collector,
+                    now=now,
+                    offline_only=False,
+                )
+            except Exception as exc:
+                logger.warning("Live external feed fetch failed during Atlas bootstrap", extra={"reason": str(exc)})
+
+        readings = generate_telemetry_readings(
+            assets=assets,
+            duration_minutes=duration_minutes,
+            interval_seconds=60,
+            end_time=now,
+            fault_profile=fault_profile,
+            nominal_frequency_hz=settings.nominal_frequency_hz,
+            seed=42,
+        )
+        if live_bundle is not None:
+            readings = _overlay_live_feeds_on_readings(
+                readings,
+                live_bundle,
+                nominal_frequency_hz=settings.nominal_frequency_hz,
+            )
+
+        ingest_res = ingest_telemetry_batches(db, readings, batch_size=1000, settings=settings)
+        risk_res = run_risk_pipeline(
+            db=db,
+            window_minutes=duration_minutes,
+            as_of=now,
+            rolling_window_minutes=min(15, max(5, duration_minutes // 2)),
+            mode="auto",
+            settings=settings,
+        )
+        casc_res = _safe_propagate_cascading(db, settings)
+        return {
+            "ok": True,
+            "timeseries_native": bool(init_res.get("timeseries_native", False)),
+            "assets_seeded": len(assets),
+            "telemetry_inserted": int(ingest_res.get("inserted_docs", 0)),
+            "snapshots_written": int(risk_res.get("snapshots_written", 0)),
+            "risk_mode": str(risk_res.get("mode", "auto")),
+            "risk_level_counts": risk_res.get("risk_level_counts", {}),
+            "elevated_upstream_assets": int(casc_res.get("elevated_upstream_assets", 0)),
+            "live_feed_status": live_bundle.overall_status if live_bundle is not None else "OFFLINE",
+        }
+    except Exception as exc:
+        logger.exception("Live MongoDB Atlas bootstrap failed")
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 def reset_demo_state(
@@ -335,6 +431,7 @@ def reset_demo_state(
         mode="auto",
         settings=settings,
     )
+    casc_res = _safe_propagate_cascading(db, settings)
     return {
         "ok": True,
         "incidents_cleared": int(inc_deleted),
@@ -342,6 +439,7 @@ def reset_demo_state(
         "assets_refreshed": len(assets),
         "telemetry_inserted": int(ingest_res.get("inserted_docs", 0)),
         "risk_level_counts": risk_res.get("risk_level_counts", {}),
+        "elevated_upstream_assets": int(casc_res.get("elevated_upstream_assets", 0)),
         "live_feed_status": live_bundle.overall_status if live_bundle is not None else "OFFLINE",
     }
 
@@ -373,6 +471,7 @@ def sync_live_grid_feeds_now(
             weather_collector=weather_collector,
             offline_only=offline_only,
         )
+        _safe_propagate_cascading(db, settings)
         ext = cycle.get("external_feeds") or {}
         rlc = cycle.get("risk_level_counts") or {}
         scored_count = sum(int(v) for v in rlc.values()) if rlc else int(cycle.get("telemetry_ingested", 0))
@@ -597,14 +696,138 @@ def get_live_collection_stats(db: Any, settings: GridSettings) -> dict[str, Any]
     except Exception:
         pass
 
+    server_version = "In-Memory (mongomock)"
+    try:
+        binfo = db.command("buildInfo")
+        if binfo.get("version"):
+            server_version = f"MongoDB {binfo['version']}"
+    except Exception:
+        pass
+
+    ext_feeds_count = (
+        int(db[settings.external_feeds_collection].count_documents({}))
+        if settings.external_feeds_collection in existing
+        else 0
+    )
+
     return {
         "telemetry": telemetry_stats,
         "collections": rows,
         "total_active_indexes": total_active_indexes,
         "db_stats": db_stats,
         "change_stream_status": change_stream_status,
+        "server_version": server_version,
+        "external_feeds_count": ext_feeds_count,
         "is_live_collstats": any(r["live_collstats"] for r in rows),
     }
+
+
+def _extract_winning_stage(plan: dict[str, Any] | None) -> tuple[str, str]:
+    """Recursively extract leaf access stage (IXSCAN/COLLSCAN/CLUSTERED_IXSCAN) and index name from explain()."""
+    if not isinstance(plan, dict):
+        return "UNKNOWN", "--"
+    stage = str(plan.get("stage", "UNKNOWN"))
+    idx_name = str(plan.get("indexName") or "--")
+    if stage in {"IXSCAN", "COLLSCAN", "CLUSTERED_IXSCAN", "COUNT_SCAN", "IDHACK"}:
+        return stage, idx_name
+    for key in ("inputStage", "queryPlan", "winningPlan"):
+        child = plan.get(key)
+        if isinstance(child, dict):
+            s, i = _extract_winning_stage(child)
+            if s != "UNKNOWN":
+                return s, i
+    for key in ("inputStages", "shards"):
+        children = plan.get(key)
+        if isinstance(children, list):
+            for ch in children:
+                s, i = _extract_winning_stage(ch)
+                if s != "UNKNOWN":
+                    return s, i
+    return stage, idx_name
+
+
+def run_live_atlas_explain_profiler(db: Any, settings: GridSettings) -> dict[str, Any]:
+    """Execute 3 real explain('executionStats') queries against live MongoDB / Atlas."""
+    rows: list[dict[str, Any]] = []
+    try:
+        sample_risk = get_risk_snapshots_collection(db, settings).find_one({}, {"_id": 0, "asset_id": 1, "window_end": 1})
+        sample_asset = str((sample_risk or {}).get("asset_id") or "SUB-IND-01")
+        sample_win = (sample_risk or {}).get("window_end")
+
+        workloads: list[tuple[str, str, Any]] = [
+            (
+                "Q1: Top-10 Risk Leaderboard",
+                settings.risk_collection,
+                lambda: db.command(
+                    {
+                        "explain": {
+                            "find": settings.risk_collection,
+                            "filter": {"window_end": sample_win} if sample_win is not None else {},
+                            "sort": {"risk_score": -1},
+                            "limit": 10,
+                        },
+                        "verbosity": "executionStats",
+                    }
+                ),
+            ),
+            (
+                "Q2: Active Alarm Queue (ISA-18.2)",
+                settings.incidents_collection,
+                lambda: db.command(
+                    {
+                        "explain": {
+                            "find": settings.incidents_collection,
+                            "filter": {"status": {"$in": list(ACTIVE_INCIDENT_STATUSES)}},
+                            "sort": {"risk_score": -1},
+                        },
+                        "verbosity": "executionStats",
+                    }
+                ),
+            ),
+            (
+                f"Q3: Per-Asset Time Series Lookup ({sample_asset})",
+                settings.telemetry_collection,
+                lambda: db.command(
+                    {
+                        "explain": {
+                            "find": settings.telemetry_collection,
+                            "filter": {"metadata.asset_id": sample_asset},
+                            "sort": {"timestamp": -1},
+                            "limit": 30,
+                        },
+                        "verbosity": "executionStats",
+                    }
+                ),
+            ),
+        ]
+
+        for label, coll_name, runner in workloads:
+            raw = runner()
+            exec_stats = raw.get("executionStats") or {}
+            if not exec_stats and isinstance(raw.get("stages"), list):
+                for stg in raw["stages"]:
+                    if isinstance(stg, dict) and "$cursor" in stg:
+                        cur = stg["$cursor"]
+                        exec_stats = cur.get("executionStats") or {}
+                        raw = cur
+                        break
+            qp = raw.get("queryPlanner") or {}
+            stage, idx_name = _extract_winning_stage(qp.get("winningPlan"))
+            rows.append(
+                {
+                    "Workload": label,
+                    "Collection": coll_name,
+                    "Access Stage": stage,
+                    "Index Used": idx_name,
+                    "Returned": int(exec_stats.get("nReturned", 0)),
+                    "Docs Examined": int(exec_stats.get("totalDocsExamined", 0)),
+                    "Keys Examined": int(exec_stats.get("totalKeysExamined", 0)),
+                    "Latency (ms)": int(exec_stats.get("executionTimeMillis", 0)),
+                }
+            )
+        return {"ok": True, "rows": rows}
+    except Exception as exc:
+        return {"ok": False, "rows": rows, "error": f"{type(exc).__name__}: {exc}"}
 
 
 def load_benchmark_report_markdown(report_path: Path | None = None) -> str | None:
@@ -807,6 +1030,7 @@ def trigger_risk_pipeline_safe(
                 mode="auto",
                 settings=settings,
             )
+            _safe_propagate_cascading(db, settings)
             return {
                 "ok": True,
                 "mode": "full_seed_and_assess",
@@ -827,6 +1051,7 @@ def trigger_risk_pipeline_safe(
             mode="auto",
             settings=settings,
         )
+        casc_res = _safe_propagate_cascading(db, settings)
         return {
             "ok": True,
             "mode": "risk_assessment",
@@ -835,7 +1060,8 @@ def trigger_risk_pipeline_safe(
                 f"{risk_report['snapshots_written']} snapshots updated "
                 f"[P1 CRITICAL={risk_report['risk_level_counts'].get('CRITICAL', 0)}, "
                 f"P2 HIGH={risk_report['risk_level_counts'].get('HIGH', 0)}, "
-                f"P3 WATCH={risk_report['risk_level_counts'].get('WATCH', 0)}]."
+                f"P3 WATCH={risk_report['risk_level_counts'].get('WATCH', 0)}, "
+                f"Cascading={casc_res.get('elevated_upstream_assets', 0)}]."
             ),
             "summary": risk_report,
         }
@@ -929,6 +1155,12 @@ def _normalize_risk_doc(doc: dict[str, Any], topo: dict[str, Any] | None = None)
         else:
             action = "Continue standard automated SCADA monitoring; no operator action required."
 
+    base_score = round(float(doc.get("risk_score", 0.0)), 2)
+    casc_score = round(float(doc.get("cascading_risk_score", base_score)), 2)
+    casc_delta = round(float(doc.get("cascading_delta", max(0.0, casc_score - base_score))), 2)
+    raw_contribs = doc.get("cascading_contributors")
+    contribs_list = raw_contribs if isinstance(raw_contribs, list) else []
+
     return {
         "asset_id": str(doc["asset_id"]),
         "asset_name": str(doc.get("asset_name", t.get("name", doc["asset_id"]))),
@@ -936,7 +1168,11 @@ def _normalize_risk_doc(doc: dict[str, Any], topo: dict[str, Any] | None = None)
         "zone_type": str(doc.get("zone_type", t.get("zone_type", "unknown"))),
         "substation_id": str(doc.get("substation_id", t.get("substation_id", "UNKNOWN"))),
         "feeder_id": str(doc.get("feeder_id", t.get("feeder_id", "UNKNOWN"))),
-        "risk_score": round(float(doc.get("risk_score", 0.0)), 2),
+        "risk_score": base_score,
+        "local_risk_score": round(float(doc.get("local_risk_score", base_score)), 2),
+        "cascading_risk_score": casc_score,
+        "cascading_delta": casc_delta,
+        "cascading_contributors": contribs_list,
         "risk_level": str(risk_level),
         "risk_badge": format_risk_badge(str(risk_level)),
         "risk_tier": str(risk_tier),
@@ -1225,7 +1461,7 @@ def execute_control_action(
         settings=settings,
     )
     assets = ensure_realtime_bootstrap(db, settings)
-    return run_realtime_cycle(
+    cycle = run_realtime_cycle(
         db,
         assets,
         settings=settings,
@@ -1235,3 +1471,5 @@ def execute_control_action(
         weather_collector=weather_collector,
         offline_only=offline_only,
     )
+    _safe_propagate_cascading(db, settings)
+    return cycle

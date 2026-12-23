@@ -31,6 +31,7 @@ from src.ui.components import (
 )
 from src.ui.data import (
     _load_dashboard_frames,
+    bootstrap_live_atlas_database,
     build_demo_database,
     build_feeder_rollup_df,
     can_trigger_live_actions,
@@ -45,6 +46,7 @@ from src.ui.data import (
     load_external_provenance,
     load_kptcl_history_df,
     reset_demo_state,
+    run_live_atlas_explain_profiler,
     send_test_ntfy_alert,
     sync_live_grid_feeds_now,
     trigger_risk_pipeline_safe,
@@ -70,6 +72,7 @@ __all__ = [
     "RISK_LEVEL_COLORS",
     "RISK_LEVEL_ORDER",
     "_load_dashboard_frames",
+    "bootstrap_live_atlas_database",
     "build_demo_database",
     "build_feeder_rollup_df",
     "can_trigger_live_actions",
@@ -87,6 +90,7 @@ __all__ = [
     "load_kptcl_history_df",
     "render_streamlit_app",
     "reset_demo_state",
+    "run_live_atlas_explain_profiler",
     "send_test_ntfy_alert",
     "sync_live_grid_feeds_now",
     "trigger_risk_pipeline_safe",
@@ -393,6 +397,45 @@ def render_streamlit_app() -> None:
     cold_start = get_cold_start_status(db, settings)
     if cold_start["is_cold_start"]:
         render_adms_header(kpis=None, operator_name=operator_name, sync_utc_str="COLD START", source_mode=source_mode)
+        if source_mode == "Live MongoDB" and live_reachable:
+            with st.container(border=True):
+                st.markdown("#### ONE-CLICK LIVE MONGODB ATLAS INITIALIZATION")
+                st.caption(
+                    "Creates native MongoDB Time Series collection (`grid_telemetry`) & compound indexes, "
+                    "seeds 6 real Bengaluru OSM KPTCL/BESCOM substations (60 assets), polls live KPTCL SLDC "
+                    "(60s) + Open-Meteo Bengaluru weather (15m), executes native `$setWindowFields` + `$merge`, "
+                    "and computes `$graphLookup` cascading risk."
+                )
+                if st.button(
+                    "Initialize Live MongoDB Atlas (OSM Bengaluru + Live KPTCL + Time Series)",
+                    type="primary",
+                    key="btn_cold_start_atlas_init",
+                ):
+                    with st.spinner(
+                        "Initializing native MongoDB Time Series, seeding real Bengaluru OSM substations, "
+                        "polling live KPTCL SLDC + Open-Meteo, and running native risk pipeline..."
+                    ):
+                        boot = bootstrap_live_atlas_database(
+                            db,
+                            settings,
+                            fault_profile=fault_profile,
+                            duration_minutes=30,
+                            use_real_osm=use_real_osm,
+                            use_live_feeds=live_feeds_enabled,
+                            updated_by=operator_name,
+                            kptcl_collector=kptcl_collector,
+                            weather_collector=weather_collector,
+                        )
+                    if boot.get("ok"):
+                        st.session_state["_last_auto_tick_ts"] = datetime.now(timezone.utc).timestamp()
+                        st.success(
+                            f"Live Atlas Ready ({boot['risk_mode']}, native_ts={boot['timeseries_native']}): "
+                            f"seeded {boot['assets_seeded']} Bengaluru assets, ingested {boot['telemetry_inserted']:,} docs, "
+                            f"scored {boot['snapshots_written']} snapshots ({boot['elevated_upstream_assets']} cascading upstream)."
+                        )
+                        st.rerun()
+                    else:
+                        st.error(f"Atlas initialization failed: {boot.get('error', 'unknown error')}")
         render_cold_start_guide(cold_start, source_mode)
         return
 
