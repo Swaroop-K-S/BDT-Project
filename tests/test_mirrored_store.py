@@ -297,3 +297,26 @@ def test_failover_buffer_replay_delta_sync_compaction_and_health_diagnostics() -
     assert len(health["rows"]) == 6
     assert any(r["Subsystem"] == "In-Memory Hot Backup" for r in health["rows"])
     assert any(r["Subsystem"] == "Risk + $graphLookup Pipeline" and r["Status"] == "HEALTHY" for r in health["rows"])
+
+
+def test_ist_timezone_display_helpers() -> None:
+    from datetime import datetime, timezone
+    import pandas as pd
+
+    from src.ui.styles import ensure_ist, now_ist_str, to_ist_series
+
+    utc_dt = datetime(2026, 12, 24, 7, 31, 52, tzinfo=timezone.utc)
+    ist_dt = ensure_ist(utc_dt)
+    assert ist_dt.strftime("%Y-%m-%d %H:%M:%S") == "2026-12-24 13:01:52"
+
+    # Naive UTC datetime also shifts +05:30 cleanly
+    naive_utc = datetime(2026, 12, 24, 7, 31, 52)
+    assert ensure_ist(naive_utc).strftime("%H:%M:%S") == "13:01:52"
+
+    # Pandas series conversion for Plotly x-axes produces wall-clock IST
+    s = pd.Series([utc_dt, naive_utc])
+    ist_s = to_ist_series(s)
+    assert ist_s.iloc[0].strftime("%H:%M:%S") == "13:01:52"
+    assert ist_s.iloc[1].strftime("%H:%M:%S") == "13:01:52"
+    assert now_ist_str().endswith("IST")
+

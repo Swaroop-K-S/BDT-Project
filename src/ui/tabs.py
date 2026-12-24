@@ -41,7 +41,10 @@ from src.ui.styles import (
     RISK_LEVEL_COLORS,
     RISK_LEVEL_ORDER,
     apply_isa101_chart_layout,
+    ensure_ist,
     human_bytes,
+    now_ist_str,
+    to_ist_series,
 )
 
 
@@ -50,6 +53,8 @@ def _rerun_control_room(*, full: bool = True) -> None:
     import streamlit as st
     from streamlit.errors import StreamlitAPIException
 
+    st.session_state.pop("_cached_mirror_summary", None)
+    st.session_state.pop("_cached_l4_stats", None)
     if full:
         st.rerun()
         return
@@ -216,7 +221,7 @@ def render_tab_l1_overview(
                 a_txt = f"{sres['avg_ambient_c']:.1f} C" if sres.get("avg_ambient_c") is not None else "n/a"
                 st.session_state["l1_dispatch_feedback"] = {
                     "tone": "ok",
-                    "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                    "ts": now_ist_str(),
                     "message": (
                         f"LIVE SYNC [{sres['feed_status']}] -- Karnataka {sd_txt} | "
                         f"{f_txt} | Bengaluru {a_txt} ({sres['snapshots_written']} assets scored)."
@@ -225,7 +230,7 @@ def render_tab_l1_overview(
             else:
                 st.session_state["l1_dispatch_feedback"] = {
                     "tone": "critical",
-                    "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                    "ts": now_ist_str(),
                     "message": f"LIVE SYNC FAILED -- {sres.get('error', 'unknown error')}",
                 }
             _rerun_control_room()
@@ -244,7 +249,7 @@ def render_tab_l1_overview(
                 )
             st.session_state["l1_dispatch_feedback"] = {
                 "tone": "critical",
-                "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                "ts": now_ist_str(),
                 "message": f"FAULT INJECTED on {target_feeder} -- overload telemetry and alarms updated.",
             }
             _rerun_control_room()
@@ -263,7 +268,7 @@ def render_tab_l1_overview(
                 )
             st.session_state["l1_dispatch_feedback"] = {
                 "tone": "ok",
-                "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                "ts": now_ist_str(),
                 "message": f"MITIGATION APPLIED on {target_feeder} -- awaiting consecutive normal verification windows.",
             }
             _rerun_control_room()
@@ -282,7 +287,7 @@ def render_tab_l1_overview(
                 )
             st.session_state["l1_dispatch_feedback"] = {
                 "tone": "ok",
-                "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                "ts": now_ist_str(),
                 "message": "BASELINE RESTORED -- grid_control_state set to normal.",
             }
             _rerun_control_room()
@@ -291,7 +296,7 @@ def render_tab_l1_overview(
             vres = verify_active_incidents(db, settings=settings)
             st.session_state["l1_dispatch_feedback"] = {
                 "tone": "watch" if vres["escalated_count"] > 0 else "ok",
-                "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                "ts": now_ist_str(),
                 "message": (
                     f"VERIFIER COMPLETE -- checked={vres['checked_active']}, "
                     f"auto_resolved={vres['auto_resolved_count']}, escalated={vres['escalated_count']}."
@@ -644,10 +649,11 @@ def render_tab_l1_overview(
                     f"{len(kptcl_hist)} GENUINE POLLS // AUTHENTIC CADENCE",
                 )
                 fig_kh = make_subplots(specs=[[{"secondary_y": True}]])
+                kptcl_x = to_ist_series(kptcl_hist["timestamp"])
                 if kptcl_hist["state_demand_mw"].notna().any():
                     fig_kh.add_trace(
                         go.Scatter(
-                            x=kptcl_hist["timestamp"],
+                            x=kptcl_x,
                             y=kptcl_hist["state_demand_mw"],
                             mode="lines+markers",
                             name="Karnataka Demand (MW)",
@@ -661,7 +667,7 @@ def render_tab_l1_overview(
                 if kptcl_hist["bescom_mw"].notna().any():
                     fig_kh.add_trace(
                         go.Scatter(
-                            x=kptcl_hist["timestamp"],
+                            x=kptcl_x,
                             y=kptcl_hist["bescom_mw"],
                             mode="lines+markers",
                             name="BESCOM Load (MW)",
@@ -673,7 +679,7 @@ def render_tab_l1_overview(
                 if kptcl_hist["grid_freq_hz"].notna().any():
                     fig_kh.add_trace(
                         go.Scatter(
-                            x=kptcl_hist["timestamp"],
+                            x=kptcl_x,
                             y=kptcl_hist["grid_freq_hz"],
                             mode="lines+markers",
                             name="Grid Frequency (Hz)",
@@ -950,7 +956,9 @@ def render_tab_l2_diagnostics(
         st.info(f"No telemetry readings found in grid_telemetry for {selected_asset}.")
         return
 
-    x_range = [tdf["timestamp"].min(), tdf["timestamp"].max()]
+    tdf = tdf.copy()
+    tdf["timestamp_ist"] = to_ist_series(tdf["timestamp"])
+    x_range = [tdf["timestamp_ist"].min(), tdf["timestamp_ist"].max()]
     t_col1, t_col2 = st.columns(2)
 
     with t_col1:
@@ -961,7 +969,7 @@ def render_tab_l2_diagnostics(
             fig_load = go.Figure()
             fig_load.add_trace(
                 go.Scatter(
-                    x=tdf["timestamp"],
+                    x=tdf["timestamp_ist"],
                     y=tdf["load_kw"],
                     mode="lines",
                     name="Active Load (kW)",
@@ -974,7 +982,7 @@ def render_tab_l2_diagnostics(
             if not trips.empty:
                 fig_load.add_trace(
                     go.Scatter(
-                        x=trips["timestamp"],
+                        x=trips["timestamp_ist"],
                         y=trips["load_kw"],
                         mode="markers",
                         name="Breaker Trip",
@@ -1016,7 +1024,7 @@ def render_tab_l2_diagnostics(
                 fig_oil = go.Figure()
                 fig_oil.add_trace(
                     go.Scatter(
-                        x=thermal_df["timestamp"],
+                        x=thermal_df["timestamp_ist"],
                         y=thermal_df["oil_temp_c"],
                         mode="lines",
                         name="Top-Oil Temp (°C)",
@@ -1028,7 +1036,7 @@ def render_tab_l2_diagnostics(
                 if thermal_df["ambient_temp_c"].notna().any():
                     fig_oil.add_trace(
                         go.Scatter(
-                            x=thermal_df["timestamp"],
+                            x=thermal_df["timestamp_ist"],
                             y=thermal_df["ambient_temp_c"],
                             mode="lines",
                             name="Ambient Temp (°C)",
@@ -1062,7 +1070,7 @@ def render_tab_l2_diagnostics(
         fig_pq = make_subplots(specs=[[{"secondary_y": True}]])
         fig_pq.add_trace(
             go.Scatter(
-                x=tdf["timestamp"],
+                x=tdf["timestamp_ist"],
                 y=tdf["voltage_pu"],
                 mode="lines",
                 name="Voltage (p.u.)",
@@ -1073,7 +1081,7 @@ def render_tab_l2_diagnostics(
         if tdf["power_factor"].notna().any():
             fig_pq.add_trace(
                 go.Scatter(
-                    x=tdf["timestamp"],
+                    x=tdf["timestamp_ist"],
                     y=tdf["power_factor"],
                     mode="lines",
                     name="Power Factor",
@@ -1126,7 +1134,7 @@ def render_tab_l2_diagnostics(
                 )
             fd_col.download_button(
                 "Export Telemetry CSV",
-                data=tdf.to_csv(index=False).encode("utf-8"),
+                data=tdf.drop(columns=["timestamp_ist"], errors="ignore").to_csv(index=False).encode("utf-8"),
                 file_name=f"{selected_asset}_telemetry.csv",
                 mime="text/csv",
                 width="stretch",
@@ -1135,7 +1143,7 @@ def render_tab_l2_diagnostics(
             fig_freq = go.Figure()
             fig_freq.add_trace(
                 go.Scatter(
-                    x=freq_df["timestamp"],
+                    x=freq_df["timestamp_ist"],
                     y=freq_df["frequency_hz"],
                     mode="lines",
                     name="Grid Frequency (Hz)",
@@ -1318,7 +1326,7 @@ def render_tab_l3_alarms(
                     ok = acknowledge_incident(db, chosen_inc, operator_name, settings)
                     st.session_state["l3_action_feedback"] = {
                         "tone": "ok" if ok else "watch",
-                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "ts": now_ist_str(),
                         "message": (
                             f"ACKNOWLEDGED {chosen_inc} by {operator_name}."
                             if ok
@@ -1330,7 +1338,7 @@ def render_tab_l3_alarms(
                     ok = mark_fix_applied(db, chosen_inc, operator_name, settings)
                     st.session_state["l3_action_feedback"] = {
                         "tone": "ok" if ok else "watch",
-                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "ts": now_ist_str(),
                         "message": (
                             f"VERIFYING {chosen_inc} -- fix logged by {operator_name}; awaiting {settings.verify_consecutive_windows} normal windows."
                             if ok
@@ -1348,7 +1356,7 @@ def render_tab_l3_alarms(
                     )
                     st.session_state["l3_action_feedback"] = {
                         "tone": "critical" if ok else "watch",
-                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "ts": now_ist_str(),
                         "message": (
                             f"ESCALATED [T2] {chosen_inc} by {operator_name} -- Control Room Manager alerted."
                             if ok
@@ -1360,7 +1368,7 @@ def render_tab_l3_alarms(
                     vres = verify_active_incidents(db, settings=settings)
                     st.session_state["l3_action_feedback"] = {
                         "tone": "watch" if vres["escalated_count"] > 0 else "ok",
-                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "ts": now_ist_str(),
                         "message": (
                             f"VERIFIER COMPLETE -- checked={vres['checked_active']}, "
                             f"auto_resolved={vres['auto_resolved_count']}, escalated={vres['escalated_count']}."
@@ -1404,7 +1412,7 @@ def render_tab_l3_alarms(
                     mode_lbl = "DRY-RUN" if res.get("dry_run") else f"HTTP {res.get('status_code', 200)}"
                     st.session_state["l3_action_feedback"] = {
                         "tone": "ok",
-                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "ts": now_ist_str(),
                         "message": (
                             f"NTFY DELIVERED ({mode_lbl}) -> {res['url']} "
                             f"[Priority={res['priority']}, ActionButtons={res['has_actions']}]"
@@ -1413,19 +1421,44 @@ def render_tab_l3_alarms(
                 else:
                     st.session_state["l3_action_feedback"] = {
                         "tone": "critical",
-                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "ts": now_ist_str(),
                         "message": f"NTFY FAILED -> {res.get('url')}: {res.get('error', 'unknown error')}",
                     }
                 _rerun_control_room()
 
 
-def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
+def render_tab_l4_engine(
+    *,
+    db: Any,
+    settings: GridSettings,
+    mirror_summary: dict[str, Any] | None = None,
+) -> None:
     """Render L4 // MONGODB DATA ENGINE & BENCHMARKS: unified mirror parity, live collStats, explain, report."""
     import pandas as pd
     import plotly.graph_objects as go
     import streamlit as st
 
-    stats = get_live_collection_stats(db, settings)
+    now_epoch = datetime.now(timezone.utc).timestamp()
+    stats_key = (
+        id(db),
+        int(getattr(db, "dual_writes_total", 0)),
+        int(getattr(db, "mirror_only_writes", 0)),
+        bool(getattr(db, "failover_active", False)),
+    )
+    cached_stats = st.session_state.get("_cached_l4_stats")
+    if (
+        isinstance(cached_stats, dict)
+        and cached_stats.get("key") == stats_key
+        and (now_epoch - float(cached_stats.get("ts", 0.0))) < 25.0
+    ):
+        stats = cached_stats["value"]
+    else:
+        stats = get_live_collection_stats(db, settings)
+        st.session_state["_cached_l4_stats"] = {
+            "key": stats_key,
+            "ts": now_epoch,
+            "value": stats,
+        }
     ts_stats = stats["telemetry"]
     bench_json = load_benchmark_report_json()
     comparisons = (
@@ -1500,9 +1533,9 @@ def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
     # Unified Dual-Write Parity Panel (MongoDB Atlas Primary + In-Memory Hot Backup)
     if hasattr(db, "mirror_health_summary"):
         st.space("small")
-        ms = db.mirror_health_summary(settings)
+        ms = mirror_summary if isinstance(mirror_summary, dict) else db.mirror_health_summary(settings)
         sync_ts = ms.get("last_sync_utc")
-        sync_str = sync_ts.strftime("%H:%M:%S UTC") if isinstance(sync_ts, datetime) else "BOOTSTRAPPED"
+        sync_str = ensure_ist(sync_ts).strftime("%H:%M:%S IST") if isinstance(sync_ts, datetime) else "BOOTSTRAPPED"
         with st.container(border=True):
             mh_col, mb1, mb2, mb3 = st.columns([2.4, 1.05, 1.05, 1.05])
             with mh_col:
@@ -1522,13 +1555,13 @@ def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
                 if hres.get("ok"):
                     st.session_state["l4_mirror_feedback"] = {
                         "tone": "ok",
-                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "ts": now_ist_str(),
                         "message": f"HYDRATED RAM BACKUP -- mirrored {hres['total_mirrored']:,} documents from MongoDB Atlas.",
                     }
                 else:
                     st.session_state["l4_mirror_feedback"] = {
                         "tone": "watch",
-                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "ts": now_ist_str(),
                         "message": f"HYDRATE SKIPPED -- {hres.get('reason', 'primary inactive')}.",
                     }
                 _rerun_control_room()
@@ -1543,7 +1576,7 @@ def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
                 if rres.get("ok"):
                     st.session_state["l4_mirror_feedback"] = {
                         "tone": "ok",
-                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "ts": now_ist_str(),
                         "message": (
                             f"RESYNCED TO ATLAS -- upserted {rres['total_pushed']:,} docs "
                             f"(replayed {rres.get('replayed_append', 0):,} buffered failover docs)."
@@ -1552,7 +1585,7 @@ def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
                 else:
                     st.session_state["l4_mirror_feedback"] = {
                         "tone": "critical",
-                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "ts": now_ist_str(),
                         "message": f"RESYNC FAILED -- {rres.get('reason', 'atlas unreachable')}.",
                     }
                 _rerun_control_room()
@@ -1566,13 +1599,13 @@ def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
                 if cres.get("ok"):
                     st.session_state["l4_mirror_feedback"] = {
                         "tone": "ok",
-                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "ts": now_ist_str(),
                         "message": f"STORAGE COMPACTED -- {cres['message']}",
                     }
                 else:
                     st.session_state["l4_mirror_feedback"] = {
                         "tone": "critical",
-                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "ts": now_ist_str(),
                         "message": f"COMPACT FAILED -- {cres.get('error', 'unknown error')}",
                     }
                 _rerun_control_room()
@@ -1590,26 +1623,34 @@ def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
 
     st.space("small")
 
-    # End-to-End Connection & Pipeline Health Verifier Matrix
+    # End-to-End Connection & Pipeline Health Verifier Matrix (on-demand to avoid WAN boot overhead)
     with st.container(border=True):
         hh_col, hb_col = st.columns([3.8, 1.4])
+        health_res = st.session_state.get("l4_health_diag")
         with hh_col:
-            health_res = st.session_state.get("l4_health_diag")
-            if not isinstance(health_res, dict):
-                health_res = run_system_health_diagnostics(db, settings)
-                st.session_state["l4_health_diag"] = health_res
+            if isinstance(health_res, dict):
+                hdr_meta = f"{'ALL SYSTEMS HEALTHY' if health_res.get('ok') else 'CHECK SUBSYSTEMS'} // {health_res.get('checked_at_utc', '')}"
+                hdr_tone = "ok" if health_res.get("ok") else "watch"
+            else:
+                hdr_meta = "ON-DEMAND PROBE // CLICK TO VERIFY"
+                hdr_tone = "normal"
             render_panel_header(
                 "END-TO-END CONNECTION & PIPELINE HEALTH MATRIX",
-                f"{'ALL SYSTEMS HEALTHY' if health_res.get('ok') else 'CHECK SUBSYSTEMS'} // {health_res.get('checked_at_utc', '')}",
-                meta_tone="ok" if health_res.get("ok") else "watch",
+                hdr_meta,
+                meta_tone=hdr_tone,
             )
         if hb_col.button("Run Live Health Check", key="btn_l4_health_check", width="stretch"):
             with st.spinner("Probing MongoDB Atlas RTT, RAM backup parity, live feeds, and pipelines..."):
                 st.session_state["l4_health_diag"] = run_system_health_diagnostics(db, settings)
             _rerun_control_room()
-        health_rows = st.session_state.get("l4_health_diag", {}).get("rows") or []
+        health_rows = health_res.get("rows") if isinstance(health_res, dict) else None
         if health_rows:
             st.dataframe(pd.DataFrame(health_rows), width="stretch", hide_index=True)
+        else:
+            st.caption(
+                "Click Run Live Health Check to probe MongoDB Atlas ping RTT, Unified Dual-Write parity, "
+                "KPTCL SLDC + Open-Meteo feed freshness, risk pipeline window alignment, and ISA-18.2 alarm sync."
+            )
 
     st.space("small")
 

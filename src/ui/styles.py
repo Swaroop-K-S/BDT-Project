@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 # ISA-101 / ISA-18.2 Priority Hierarchy & Color Discipline
@@ -883,6 +883,9 @@ def human_bytes(value: float | int | None) -> str:
     return f"{size:,.1f} TiB"
 
 
+IST_TZ = timezone(timedelta(hours=5, minutes=30))
+
+
 def ensure_utc(ts: Any) -> datetime | None:
     if not isinstance(ts, datetime):
         return None
@@ -891,10 +894,29 @@ def ensure_utc(ts: Any) -> datetime | None:
     return ts.astimezone(timezone.utc)
 
 
+def ensure_ist(ts: Any) -> datetime | None:
+    """Convert any UTC/aware/naive timestamp to IST (UTC+05:30) for Bengaluru control-room display."""
+    utc_dt = ensure_utc(ts)
+    return utc_dt.astimezone(IST_TZ) if utc_dt is not None else None
+
+
+def now_ist_str(fmt: str = "%H:%M:%S IST") -> str:
+    """Return current India Standard Time formatted for SCADA UI timestamps."""
+    return datetime.now(IST_TZ).strftime(fmt)
+
+
+def to_ist_series(series: Any) -> Any:
+    """Convert a pandas datetime Series from UTC to wall-clock IST timestamps for Plotly axes."""
+    import pandas as pd
+
+    dt_s = pd.to_datetime(series, utc=True, errors="coerce")
+    return dt_s.dt.tz_convert(IST_TZ).dt.tz_localize(None)
+
+
 def apply_isa101_chart_layout(
     fig: Any,
     *,
-    xaxis_title: str = "Timestamp (UTC)",
+    xaxis_title: str = "Timestamp (IST)",
     yaxis_title: str = "",
     height: int = 330,
     x_range: list[Any] | None = None,

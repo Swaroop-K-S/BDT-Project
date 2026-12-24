@@ -60,9 +60,11 @@ from src.ui.styles import (
     ISA101_SCADA_CSS,
     RISK_LEVEL_COLORS,
     RISK_LEVEL_ORDER,
+    ensure_ist,
     ensure_utc,
     format_incident_badge,
     format_risk_badge,
+    now_ist_str,
 )
 from src.ui.tabs import (
     render_tab_l1_overview,
@@ -288,7 +290,23 @@ def render_streamlit_app() -> None:
             st.session_state["_last_auto_tick_ts"] = datetime.now(timezone.utc).timestamp()
 
     db = st.session_state[db_cache_key]
-    mirror_summary = db.mirror_health_summary(settings)
+    now_mono = datetime.now(timezone.utc).timestamp()
+    ms_sig = (
+        db_cache_key,
+        int(getattr(db, "dual_writes_total", 0)),
+        int(getattr(db, "mirror_only_writes", 0)),
+        bool(getattr(db, "failover_active", False)),
+    )
+    cached_ms = st.session_state.get("_cached_mirror_summary")
+    if (
+        isinstance(cached_ms, dict)
+        and cached_ms.get("sig") == ms_sig
+        and (now_mono - float(cached_ms.get("ts", 0.0))) < 25.0
+    ):
+        mirror_summary = cached_ms["data"]
+    else:
+        mirror_summary = db.mirror_health_summary(settings)
+        st.session_state["_cached_mirror_summary"] = {"sig": ms_sig, "ts": now_mono, "data": mirror_summary}
     mirror_status = str(mirror_summary["mode_label"])
 
     render_sidebar_brand(
@@ -306,6 +324,7 @@ def render_streamlit_app() -> None:
             if st.button("Reconnect Atlas & Resync Backup", key="btn_sidebar_reconnect", width="stretch"):
                 resync_res = db.resync_mirror_to_primary(settings)
                 if resync_res.get("ok"):
+                    st.session_state.pop("_cached_mirror_summary", None)
                     st.success(f"Reconnected Atlas & resynced {resync_res['total_pushed']} docs.")
                     st.rerun()
                 else:
@@ -334,6 +353,7 @@ def render_streamlit_app() -> None:
                 )
             if sres.get("ok"):
                 st.session_state["_last_auto_tick_ts"] = datetime.now(timezone.utc).timestamp()
+                st.session_state.pop("_cached_mirror_summary", None)
                 sd_txt = f"{sres['state_demand_mw']:,.0f} MW" if sres.get("state_demand_mw") is not None else "n/a"
                 f_txt = f"{sres['grid_freq_hz']:.2f} Hz" if sres.get("grid_freq_hz") is not None else "n/a"
                 st.success(f"Dual-Write Sync [{sres['feed_status']}]: {sd_txt} | {f_txt}")
@@ -347,6 +367,7 @@ def render_streamlit_app() -> None:
                     db, settings, window_minutes=window_minutes, fault_profile=fault_profile
                 )
             if outcome["ok"]:
+                st.session_state.pop("_cached_mirror_summary", None)
                 st.success(outcome["message"])
                 st.rerun()
             else:
@@ -378,6 +399,7 @@ def render_streamlit_app() -> None:
                             mode="auto",
                             settings=settings,
                         )
+                        st.session_state.pop("_cached_mirror_summary", None)
                         st.success(
                             f"Ingested {run.stats.inserted:,} docs ({sim_scenario}); scored "
                             f"{res['snapshots_written']} assets "
@@ -408,14 +430,32 @@ def render_streamlit_app() -> None:
                         weather_collector=weather_collector,
                     )
                 st.session_state["_last_auto_tick_ts"] = datetime.now(timezone.utc).timestamp()
+                st.session_state.pop("_cached_mirror_summary", None)
                 st.success(
                     f"Baseline restored: cleared {res['incidents_cleared']} incidents and "
                     f"{res['snapshots_cleared']} snapshots; refreshed {res['assets_refreshed']} assets."
                 )
                 st.rerun()
 
-    # Cold-start check & collapsible sidebar topology filters (kept outside fragment so filters never flicker)
-    cold_start = get_cold_start_status(db, settings)
+    # Derive cold-start status from mirror_summary directly (0 extra Atlas RPCs!)
+    ms_counts = {
+        r["Collection"]: int(
+            r["MongoDB Atlas"] if (mirror_summary.get("primary_active") and r.get("MongoDB Atlas") is not None) else r["In-Memory Backup"]
+        )
+        for r in mirror_summary.get("collections", [])
+    }
+    cold_start = {
+        "counts": {
+            "grid_topology": ms_counts.get(settings.topology_collection, 0),
+            "grid_telemetry": ms_counts.get(settings.telemetry_collection, 0),
+            "risk_snapshots": ms_counts.get(settings.risk_collection, 0),
+            "grid_incidents": ms_counts.get(settings.incidents_collection, 0),
+        },
+        "needs_topology": ms_counts.get(settings.topology_collection, 0) == 0,
+        "needs_telemetry": ms_counts.get(settings.telemetry_collection, 0) == 0,
+        "needs_risk": ms_counts.get(settings.risk_collection, 0) == 0,
+        "is_cold_start": ms_counts.get(settings.risk_collection, 0) == 0,
+    }
     if cold_start["is_cold_start"]:
         render_adms_header(
             kpis=None,
@@ -455,6 +495,7 @@ def render_streamlit_app() -> None:
                         )
                     if boot.get("ok"):
                         st.session_state["_last_auto_tick_ts"] = datetime.now(timezone.utc).timestamp()
+                        st.session_state.pop("_cached_mirror_summary", None)
                         st.success(
                             f"Unified Atlas + RAM Ready ({boot['risk_mode']}, native_ts={boot['timeseries_native']}): "
                             f"seeded {boot['assets_seeded']} Bengaluru assets, ingested {boot['telemetry_inserted']:,} docs, "
@@ -508,6 +549,7 @@ def render_streamlit_app() -> None:
 
     # Fragment-scoped live telemetry/KPI/tab body: polls on KPTCL SLDC's real 60s cadence without sidebar flicker
     run_every = refresh_interval_s if auto_refresh else None
+    _fresh_frames_holder: dict[str, Any] = {"frames": initial_frames}
 
     @st.fragment(run_every=run_every)
     def _render_live_control_room_body() -> None:
@@ -528,9 +570,10 @@ def render_streamlit_app() -> None:
                     force_refresh=False,
                 )
                 st.session_state["_last_auto_tick_ts"] = datetime.now(timezone.utc).timestamp()
+                st.session_state.pop("_cached_mirror_summary", None)
                 st.rerun()
 
-        frames = _load_dashboard_frames(db, settings, zone_type=None)
+        frames = _fresh_frames_holder.pop("frames", None) or _load_dashboard_frames(db, settings, zone_type=None)
         risk_df = frames["risk_df"]
         incidents_df = frames["incidents_df"]
 
@@ -542,7 +585,7 @@ def render_streamlit_app() -> None:
             sel_feeders=sel_feeders,
             sel_levels=sel_levels,
         )
-        active_mirror_status = str(db.mirror_health_summary(settings)["mode_label"])
+        active_mirror_status = mirror_status
         if filtered_risk.empty:
             render_adms_header(
                 kpis=None,
@@ -557,14 +600,14 @@ def render_streamlit_app() -> None:
         kpis = compute_kpis(filtered_risk, filtered_incidents)
         ordered_risk = filtered_risk.sort_values("risk_score", ascending=False).reset_index(drop=True)
         latest_ts = (
-            ensure_utc(ordered_risk["window_end"].dropna().max())
+            ensure_ist(ordered_risk["window_end"].dropna().max())
             if not ordered_risk["window_end"].dropna().empty
             else None
         )
         sync_utc_str = (
-            latest_ts.strftime("%Y-%m-%d %H:%M UTC")
+            latest_ts.strftime("%Y-%m-%d %H:%M IST")
             if latest_ts
-            else datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            else now_ist_str("%Y-%m-%d %H:%M IST")
         )
         provenance = load_external_provenance(db, settings)
 
@@ -617,7 +660,7 @@ def render_streamlit_app() -> None:
                 operator_name=operator_name,
             )
         with tab_l4:
-            render_tab_l4_engine(db=db, settings=settings)
+            render_tab_l4_engine(db=db, settings=settings, mirror_summary=mirror_summary)
 
     _render_live_control_room_body()
 

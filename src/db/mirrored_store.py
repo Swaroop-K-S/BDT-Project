@@ -570,10 +570,12 @@ class MirroredDatabase:
         self,
         settings: GridSettings | None = None,
         *,
-        telemetry_limit: int = 5000,
-        risk_limit: int = 600,
+        telemetry_limit: int = 1800,
+        risk_limit: int = 180,
     ) -> dict[str, Any]:
-        """Hydrate managed collections from MongoDB Primary into the bounded in-memory hot backup."""
+        """Hydrate managed collections from MongoDB Primary into the bounded RAM hot backup in parallel."""
+        from concurrent.futures import ThreadPoolExecutor
+
         cfg = settings or get_settings()
         if not self.is_primary_active:
             return {"ok": False, "reason": "primary_inactive", "synced": {}}
@@ -584,15 +586,22 @@ class MirroredDatabase:
             (cfg.incidents_collection, None, "updated_at"),
             (cfg.oncall_collection, None, "contact_id"),
             (cfg.control_state_collection, None, "updated_at"),
-            (cfg.external_feeds_collection, 250, "timestamp"),
+            (cfg.external_feeds_collection, 150, "timestamp"),
             (cfg.telemetry_collection, telemetry_limit, "timestamp"),
         ]
-        synced: dict[str, int] = {}
-        for coll_name, lim, sfield in managed_specs:
-            if coll_name in existing:
-                synced[coll_name] = self.sync_collection_to_mirror(coll_name, limit=lim, sort_field=sfield)
-            else:
-                synced[coll_name] = 0
+        synced: dict[str, int] = {c: 0 for c, _, _ in managed_specs}
+        active_specs = [(c, lim, sf) for c, lim, sf in managed_specs if c in existing]
+        if active_specs:
+            with ThreadPoolExecutor(max_workers=min(7, len(active_specs))) as pool:
+                futs = {
+                    c: pool.submit(self.sync_collection_to_mirror, c, limit=lim, sort_field=sf)
+                    for c, lim, sf in active_specs
+                }
+                for c, fut in futs.items():
+                    try:
+                        synced[c] = int(fut.result())
+                    except Exception:
+                        synced[c] = 0
         self.last_sync_utc = datetime.now(timezone.utc)
         return {"ok": True, "synced": synced, "total_mirrored": sum(synced.values())}
 
@@ -667,7 +676,9 @@ class MirroredDatabase:
         }
 
     def mirror_health_summary(self, settings: GridSettings | None = None) -> dict[str, Any]:
-        """Return primary vs. in-memory backup parity metrics and failover health."""
+        """Return primary vs. in-memory backup parity metrics and failover health (parallelized)."""
+        from concurrent.futures import ThreadPoolExecutor
+
         cfg = settings or get_settings()
         coll_names = [
             cfg.topology_collection,
@@ -682,11 +693,29 @@ class MirroredDatabase:
         primary_existing = set(self.primary_db.list_collection_names()) if self.is_primary_active else set()
         mirror_existing = set(self.mirror_db.list_collection_names())
 
+        p_counts: dict[str, int] = {c: 0 for c in coll_names}
+        if self.is_primary_active:
+            active_p = [c for c in coll_names if c in primary_existing]
+            if active_p:
+                def _count_primary(name: str) -> int:
+                    try:
+                        return int(self.primary_db[name].estimated_document_count())
+                    except Exception:
+                        return int(self.primary_db[name].count_documents({}))
+
+                with ThreadPoolExecutor(max_workers=min(7, len(active_p))) as pool:
+                    futs = {c: pool.submit(_count_primary, c) for c in active_p}
+                    for c, fut in futs.items():
+                        try:
+                            p_counts[c] = int(fut.result())
+                        except Exception:
+                            p_counts[c] = 0
+
         per_collection: list[dict[str, Any]] = []
         total_primary = 0
         total_mirror = 0
         for cname in coll_names:
-            p_cnt = int(self.primary_db[cname].count_documents({})) if cname in primary_existing else 0
+            p_cnt = p_counts[cname]
             m_cnt = int(self.mirror_db[cname].count_documents({})) if cname in mirror_existing else 0
             total_primary += p_cnt
             total_mirror += m_cnt

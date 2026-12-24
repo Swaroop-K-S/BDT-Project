@@ -49,7 +49,7 @@ from src.ingest.simulator import (
 from src.logging_utils import get_logger
 from src.risk.cascading_risk import propagate_cascading_risk
 from src.risk.risk_runner import run_risk_pipeline
-from src.ui.styles import format_incident_badge, format_risk_badge
+from src.ui.styles import format_incident_badge, format_risk_badge, now_ist_str
 
 logger = get_logger(__name__)
 
@@ -537,15 +537,15 @@ def load_kptcl_history_df(db: Any, settings: GridSettings, *, limit: int = 120) 
     """Return genuine chronological KPTCL SLDC snapshots stored in external_grid_feeds."""
     import pandas as pd
 
-    existing = set(db.list_collection_names())
-    if settings.external_feeds_collection not in existing:
+    try:
+        docs = list(
+            get_external_feeds_collection(db, settings)
+            .find({"source": "kptcl_sldc"}, {"_id": 0})
+            .sort("timestamp", -1)
+            .limit(max(1, int(limit)))
+        )
+    except Exception:
         return pd.DataFrame()
-    docs = list(
-        get_external_feeds_collection(db, settings)
-        .find({"source": "kptcl_sldc"}, {"_id": 0})
-        .sort("timestamp", -1)
-        .limit(max(1, int(limit)))
-    )
     if not docs:
         return pd.DataFrame()
     docs.reverse()
@@ -580,7 +580,7 @@ def send_test_ntfy_alert(
     use_live = settings.ntfy_enabled if live_push is None else bool(live_push)
     notifier = NtfyNotifier(settings=settings, dry_run=not use_live, timeout_seconds=8.0)
     target_topic = (topic or settings.ntfy_tier1_topic).strip()
-    now_iso = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+    now_iso = now_ist_str()
     test_incident = {
         "incident_id": f"INC-TEST-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}",
         "asset_id": "TX-IND-01-0101-01",
@@ -611,7 +611,9 @@ def send_test_ntfy_alert(
 
 
 def get_live_collection_stats(db: Any, settings: GridSettings) -> dict[str, Any]:
-    """Collect live MongoDB collStats, dbStats, index counts, and Change Stream capability."""
+    """Collect live MongoDB collStats, dbStats, index counts, and Change Stream capability (parallelized)."""
+    from concurrent.futures import ThreadPoolExecutor
+
     managed = [
         ("grid_telemetry", settings.telemetry_collection, True),
         ("risk_snapshots", settings.risk_collection, False),
@@ -620,13 +622,11 @@ def get_live_collection_stats(db: Any, settings: GridSettings) -> dict[str, Any]
         ("oncall_contacts", settings.oncall_collection, False),
     ]
     existing = set(db.list_collection_names())
-    rows: list[dict[str, Any]] = []
-    telemetry_stats: dict[str, Any] = {}
-    total_active_indexes = 0
 
-    for label, coll_name, is_ts in managed:
+    def _inspect_collection(item: tuple[str, str, bool]) -> tuple[str, dict[str, Any]]:
+        label, coll_name, is_ts = item
         if coll_name not in existing:
-            entry = {
+            return label, {
                 "collection": coll_name,
                 "kind": "Time Series" if is_ts else "Standard",
                 "documents": 0,
@@ -639,24 +639,15 @@ def get_live_collection_stats(db: Any, settings: GridSettings) -> dict[str, Any]
                 "bucket_count": None,
                 "live_collstats": False,
             }
-            rows.append(entry)
-            if label == "grid_telemetry":
-                telemetry_stats = entry
-            continue
 
         coll = db[coll_name]
-        doc_count = int(coll.count_documents({}))
         logical_bytes: int | None = None
         storage_bytes: int | None = None
         index_bytes: int | None = None
         bucket_count: int | None = None
         idx_count = 0
         live_ok = False
-
-        try:
-            idx_count = len(list(coll.list_indexes()))
-        except Exception:
-            idx_count = 0
+        doc_count: int | None = None
 
         try:
             raw = db.command("collStats", coll_name)
@@ -666,10 +657,27 @@ def get_live_collection_stats(db: Any, settings: GridSettings) -> dict[str, Any]
             index_bytes = int(raw.get("totalIndexSize", 0))
             if raw.get("nindexes") is not None:
                 idx_count = int(raw["nindexes"])
+            if raw.get("count") is not None and not is_ts:
+                doc_count = int(raw["count"])
             ts_info = raw.get("timeseries")
             if isinstance(ts_info, dict) and ts_info.get("bucketCount") is not None:
                 bucket_count = int(ts_info["bucketCount"])
         except Exception:
+            pass
+
+        if doc_count is None:
+            try:
+                doc_count = int(coll.estimated_document_count())
+            except Exception:
+                doc_count = int(coll.count_documents({}))
+
+        if idx_count == 0:
+            try:
+                idx_count = len(list(coll.list_indexes()))
+            except Exception:
+                idx_count = 0
+
+        if not live_ok:
             sample_docs = list(coll.find({}, {"_id": 0}).limit(50))
             if sample_docs and doc_count > 0:
                 avg_doc_bytes = (
@@ -684,7 +692,6 @@ def get_live_collection_stats(db: Any, settings: GridSettings) -> dict[str, Any]
                 storage_bytes = 0
                 index_bytes = 0
 
-        total_active_indexes += idx_count
         ratio = (
             round(logical_bytes / storage_bytes, 2)
             if logical_bytes and storage_bytes and storage_bytes > 0
@@ -695,7 +702,7 @@ def get_live_collection_stats(db: Any, settings: GridSettings) -> dict[str, Any]
             if storage_bytes is not None and doc_count > 0
             else None
         )
-        entry = {
+        return label, {
             "collection": coll_name,
             "kind": "Time Series" if is_ts else "Standard",
             "documents": doc_count,
@@ -708,46 +715,64 @@ def get_live_collection_stats(db: Any, settings: GridSettings) -> dict[str, Any]
             "bucket_count": bucket_count,
             "live_collstats": live_ok,
         }
-        rows.append(entry)
-        if label == "grid_telemetry":
-            telemetry_stats = entry
 
-    db_stats: dict[str, Any] = {"available": False}
-    try:
-        raw_db = db.command("dbStats")
-        db_stats = {
+    def _safe_cmd(cmd: str) -> dict[str, Any]:
+        try:
+            res = db.command(cmd)
+            return res if isinstance(res, dict) else {}
+        except Exception:
+            return {}
+
+    def _ext_count() -> int:
+        if settings.external_feeds_collection not in existing:
+            return 0
+        try:
+            return int(db[settings.external_feeds_collection].estimated_document_count())
+        except Exception:
+            return int(db[settings.external_feeds_collection].count_documents({}))
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        coll_futs = [pool.submit(_inspect_collection, item) for item in managed]
+        f_dbstats = pool.submit(_safe_cmd, "dbStats")
+        f_hello = pool.submit(_safe_cmd, "hello")
+        f_build = pool.submit(_safe_cmd, "buildInfo")
+        f_ext = pool.submit(_ext_count)
+
+        rows: list[dict[str, Any]] = []
+        telemetry_stats: dict[str, Any] = {}
+        total_active_indexes = 0
+        for fut in coll_futs:
+            label, entry = fut.result()
+            rows.append(entry)
+            total_active_indexes += int(entry["index_count"])
+            if label == "grid_telemetry":
+                telemetry_stats = entry
+
+        raw_db = f_dbstats.result()
+        hello = f_hello.result()
+        binfo = f_build.result()
+        ext_feeds_count = int(f_ext.result())
+
+    db_stats: dict[str, Any] = (
+        {
             "available": True,
             "collections": int(raw_db.get("collections", 0)),
             "data_size_bytes": int(raw_db.get("dataSize", 0)),
             "storage_size_bytes": int(raw_db.get("storageSize", 0)),
             "index_size_bytes": int(raw_db.get("indexSize", 0)),
         }
-    except Exception:
-        pass
+        if raw_db
+        else {"available": False}
+    )
 
     change_stream_status = "UNAVAILABLE (IN-MEMORY)"
-    try:
-        hello = db.command("hello")
+    if hello:
         if hello.get("setName"):
             change_stream_status = f"NATIVE CHANGE STREAMS ({hello['setName']})"
         else:
             change_stream_status = "POLL FALLBACK (STANDALONE)"
-    except Exception:
-        pass
 
-    server_version = "In-Memory (mongomock)"
-    try:
-        binfo = db.command("buildInfo")
-        if binfo.get("version"):
-            server_version = f"MongoDB {binfo['version']}"
-    except Exception:
-        pass
-
-    ext_feeds_count = (
-        int(db[settings.external_feeds_collection].count_documents({}))
-        if settings.external_feeds_collection in existing
-        else 0
-    )
+    server_version = f"MongoDB {binfo['version']}" if binfo.get("version") else "In-Memory (mongomock)"
 
     return {
         "telemetry": telemetry_stats,
@@ -888,32 +913,50 @@ def load_benchmark_report_json(report_path: Path | None = None) -> dict[str, Any
 
 def load_external_provenance(db: Any, settings: GridSettings) -> dict[str, Any]:
     """Read live/cached KPTCL SLDC, Open-Meteo weather, and OSM topology provenance from MongoDB."""
-    existing = set(db.list_collection_names())
-    kptcl_doc: dict[str, Any] | None = None
-    weather_doc: dict[str, Any] | None = None
+    from concurrent.futures import ThreadPoolExecutor
 
-    if settings.external_feeds_collection in existing:
-        ext_coll = get_external_feeds_collection(db, settings)
-        kptcl_doc = ext_coll.find_one({"source": "kptcl_sldc"}, {"_id": 0}, sort=[("timestamp", -1)])
-        weather_doc = ext_coll.find_one({"source": "open_meteo"}, {"_id": 0}, sort=[("timestamp", -1)])
+    def _safe_find_one(fn: Any) -> dict[str, Any] | None:
+        try:
+            doc = fn()
+            return doc if isinstance(doc, dict) else None
+        except Exception:
+            return None
 
-    latest_tel: dict[str, Any] | None = None
-    if settings.telemetry_collection in existing:
-        latest_tel = get_telemetry_collection(db, settings).find_one(
-            {},
-            {
-                "_id": 0,
-                "external_context": 1,
-                "bescom_mw": 1,
-                "karnataka_demand_mw": 1,
-                "grid_freq_hz": 1,
-                "frequency_hz": 1,
-                "ambient_temp_c": 1,
-                "ambient_source": 1,
-                "data_origin": 1,
-            },
-            sort=[("timestamp", -1)],
-        )
+    ext_coll = get_external_feeds_collection(db, settings)
+    tel_coll = get_telemetry_collection(db, settings)
+    topo_coll = get_topology_collection(db, settings)
+    tel_proj = {
+        "_id": 0,
+        "external_context": 1,
+        "bescom_mw": 1,
+        "karnataka_demand_mw": 1,
+        "grid_freq_hz": 1,
+        "frequency_hz": 1,
+        "ambient_temp_c": 1,
+        "ambient_source": 1,
+        "data_origin": 1,
+    }
+
+    def _safe_subs() -> list[dict[str, Any]]:
+        try:
+            return list(
+                topo_coll.find(
+                    {"asset_type": "substation"},
+                    {"_id": 0, "asset_id": 1, "name": 1, "topology_source": 1},
+                )
+            )
+        except Exception:
+            return []
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_kptcl = pool.submit(_safe_find_one, lambda: ext_coll.find_one({"source": "kptcl_sldc"}, {"_id": 0}, sort=[("timestamp", -1)]))
+        f_wx = pool.submit(_safe_find_one, lambda: ext_coll.find_one({"source": "open_meteo"}, {"_id": 0}, sort=[("timestamp", -1)]))
+        f_tel = pool.submit(_safe_find_one, lambda: tel_coll.find_one({}, tel_proj, sort=[("timestamp", -1)]))
+        f_subs = pool.submit(_safe_subs)
+        kptcl_doc = f_kptcl.result()
+        weather_doc = f_wx.result()
+        latest_tel = f_tel.result()
+        sub_docs = f_subs.result()
 
     state_demand_mw: float | None = None
     state_generation_mw: float | None = None
@@ -1000,12 +1043,11 @@ def load_external_provenance(db: Any, settings: GridSettings) -> dict[str, Any]:
 
     topology_source_label = "OSM BENGALURU (KPTCL/BESCOM)"
     substation_names: dict[str, str] = {}
-    if settings.topology_collection in existing:
-        topo_coll = get_topology_collection(db, settings)
-        osm_cnt = topo_coll.count_documents({"topology_source": {"$regex": "^osm"}})
-        if osm_cnt == 0:
+    if sub_docs:
+        has_osm = any(str(sdoc.get("topology_source", "")).lower().startswith("osm") for sdoc in sub_docs)
+        if not has_osm:
             topology_source_label = "BENGALURU GRID MODEL (KPTCL/BESCOM)"
-        for sdoc in topo_coll.find({"asset_type": "substation"}, {"_id": 0, "asset_id": 1, "name": 1}):
+        for sdoc in sub_docs:
             if sdoc.get("asset_id"):
                 substation_names[str(sdoc["asset_id"])] = str(sdoc.get("name") or sdoc["asset_id"])
 
@@ -1245,28 +1287,49 @@ def _normalize_risk_doc(doc: dict[str, Any], topo: dict[str, Any] | None = None)
 
 def _load_dashboard_frames(db: Any, settings: GridSettings, zone_type: str | None = None) -> dict[str, Any]:
     """Load normalized topology, latest risk_snapshots, and grid_incidents DataFrames safely."""
+    from concurrent.futures import ThreadPoolExecutor
     import pandas as pd
 
     zone_filter: dict[str, Any] = (
         {"zone_type": zone_type} if zone_type and zone_type != "ALL" else {}
     )
-    topology_docs = list(get_topology_collection(db, settings).find(zone_filter, {"_id": 0}))
+    risk_coll = get_risk_snapshots_collection(db, settings)
+
+    def _fetch_topology() -> list[dict[str, Any]]:
+        return list(get_topology_collection(db, settings).find(zone_filter, {"_id": 0}))
+
+    def _fetch_latest_window_risk() -> list[dict[str, Any]]:
+        latest_win_doc = risk_coll.find_one(
+            zone_filter,
+            {"window_end": 1, "_id": 0},
+            sort=[("window_end", -1)],
+        )
+        if latest_win_doc and latest_win_doc.get("window_end") is not None:
+            return list(
+                risk_coll.find(
+                    {**zone_filter, "window_end": latest_win_doc["window_end"]},
+                    {"_id": 0},
+                ).sort("risk_score", -1)
+            )
+        return []
+
+    def _fetch_incidents() -> list[dict[str, Any]]:
+        return list(
+            get_incidents_collection(db, settings)
+            .find(zone_filter, {"_id": 0})
+            .sort([("risk_score", -1), ("updated_at", -1)])
+        )
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_topo = pool.submit(_fetch_topology)
+        f_risk = pool.submit(_fetch_latest_window_risk)
+        f_inc = pool.submit(_fetch_incidents)
+        topology_docs = f_topo.result()
+        risk_docs = f_risk.result()
+        incident_docs = f_inc.result()
+
     topo_map = {d["asset_id"]: d for d in topology_docs if "asset_id" in d}
 
-    risk_coll = get_risk_snapshots_collection(db, settings)
-    latest_win_doc = risk_coll.find_one(
-        zone_filter,
-        {"window_end": 1, "_id": 0},
-        sort=[("window_end", -1)],
-    )
-    risk_docs: list[dict[str, Any]] = []
-    if latest_win_doc and latest_win_doc.get("window_end") is not None:
-        risk_docs = list(
-            risk_coll.find(
-                {**zone_filter, "window_end": latest_win_doc["window_end"]},
-                {"_id": 0},
-            ).sort("risk_score", -1)
-        )
     # If the latest window only scored a subset of assets, supplement from a bounded recent slice
     if len(risk_docs) < len(topo_map):
         recent_cap = max(len(topo_map) * 4, 300)
@@ -1283,11 +1346,6 @@ def _load_dashboard_frames(db: Any, settings: GridSettings, zone_type: str | Non
             seen.add(aid)
             latest_rows.append(_normalize_risk_doc(doc, topo_map.get(aid)))
 
-    incident_docs = list(
-        get_incidents_collection(db, settings)
-        .find(zone_filter, {"_id": 0})
-        .sort([("risk_score", -1), ("updated_at", -1)])
-    )
     normalized_incidents: list[dict[str, Any]] = []
     for inc in incident_docs:
         inc_copy = dict(inc)
@@ -1683,11 +1741,10 @@ def run_system_health_diagnostics(db: Any, settings: GridSettings) -> dict[str, 
     topo_cnt = get_topology_collection(db, settings).count_documents({})
     snap_ok = latest_snap is not None
     has_casc = bool(latest_snap and latest_snap.get("cascading_risk_score") is not None)
-    we_str = (
-        latest_snap["window_end"].strftime("%H:%M:%S UTC")
-        if (latest_snap and isinstance(latest_snap.get("window_end"), datetime))
-        else "none"
-    )
+    from src.ui.styles import ensure_ist, now_ist_str
+
+    we_ist = ensure_ist(latest_snap["window_end"]) if (latest_snap and isinstance(latest_snap.get("window_end"), datetime)) else None
+    we_str = we_ist.strftime("%H:%M:%S IST") if we_ist is not None else "none"
     checks.append(
         {
             "Subsystem": "Risk + $graphLookup Pipeline",
@@ -1717,6 +1774,6 @@ def run_system_health_diagnostics(db: Any, settings: GridSettings) -> dict[str, 
     overall_ok = all(c["Status"].startswith("HEALTHY") or c["Status"] in {"CACHED", "RAM ONLY"} for c in checks)
     return {
         "ok": overall_ok,
-        "checked_at_utc": now_utc.strftime("%H:%M:%S UTC"),
+        "checked_at_utc": now_ist_str("%H:%M:%S IST"),
         "rows": checks,
     }

@@ -165,7 +165,7 @@ def render_adms_header(
 def render_external_telemetry_strip(provenance: dict[str, Any]) -> None:
     """Render compact zero-emoji LIVE EXTERNAL TELEMETRY // KPTCL SLDC + OPEN-METEO bar."""
     import streamlit as st
-    from src.ui.styles import ensure_utc
+    from src.ui.styles import ensure_ist
 
     def _fmt_val_unit(val_str: str | None, unit: str) -> str:
         if val_str is None:
@@ -224,8 +224,8 @@ def render_external_telemetry_strip(provenance: dict[str, Any]) -> None:
     freq_cls = "adms-ext-val-warn" if (freq_val is not None and (freq_val < 49.90 or freq_val > 50.05)) else ""
     topo_txt = str(provenance.get("topology_source_label", "OSM BENGALURU (KPTCL/BESCOM)"))
 
-    feed_ts = ensure_utc(provenance.get("latest_feed_timestamp"))
-    feed_ts_str = feed_ts.strftime("%H:%M:%S UTC") if feed_ts else "LOCAL CACHE"
+    feed_ts = ensure_ist(provenance.get("latest_feed_timestamp"))
+    feed_ts_str = feed_ts.strftime("%H:%M:%S IST") if feed_ts else "LOCAL CACHE"
     kptcl_st = str(provenance.get("kptcl_status", status_txt)).upper()
     wx_st = str(provenance.get("weather_status", status_txt)).upper()
     feed_sub = f"SLDC:{kptcl_st} (60s) | WX:{wx_st} (15m)"
