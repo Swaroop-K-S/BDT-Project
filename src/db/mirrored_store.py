@@ -150,6 +150,7 @@ class MirroredCollection:
             except PyMongoError as exc:
                 self._db.mark_failover(exc)
         self._db.record_mirror_only_write()
+        self._db.buffer_failover_inserts(self.name, [mirror_copy])
         return self._mirror.insert_one(mirror_copy)
 
     def insert_many(self, documents: list[dict[str, Any]] | Any, *args: Any, **kwargs: Any) -> Any:
@@ -167,6 +168,7 @@ class MirroredCollection:
             except PyMongoError as exc:
                 self._db.mark_failover(exc)
         self._db.record_mirror_only_write()
+        self._db.buffer_failover_inserts(self.name, mirror_docs)
         return self._mirror.insert_many(mirror_docs, ordered=False)
 
     def replace_one(
@@ -360,9 +362,9 @@ class MirroredCollection:
                 cursor = self._primary.aggregate(pipeline, *args, **kwargs)
                 merge_target = self._extract_merge_target(pipeline)
                 if merge_target is not None:
-                    # Exhaust $merge on Atlas, then mirror merged target collection into RAM backup
+                    # Exhaust $merge on Atlas, then delta-mirror only the latest window into RAM backup
                     results = list(cursor)
-                    self._db.sync_collection_to_mirror(merge_target)
+                    self._db.sync_latest_window_to_mirror(merge_target)
                     self._db.record_dual_write()
                     return iter(results)
                 return cursor
@@ -412,6 +414,7 @@ class MirroredDatabase:
         self.mirror_fallbacks_total: int = 0
         self.last_sync_utc: datetime | None = None
         self.last_failover_error: str = ""
+        self._failover_append_buffer: dict[str, list[dict[str, Any]]] = {}
 
     @property
     def has_primary(self) -> bool:
@@ -434,6 +437,20 @@ class MirroredDatabase:
     def record_mirror_only_write(self) -> None:
         with self._lock:
             self.mirror_only_writes += 1
+
+    def buffer_failover_inserts(self, collection_name: str, docs: list[dict[str, Any]], *, max_docs: int = 2000) -> None:
+        """Buffer append-only writes during Atlas failover so they can replay on reconnect."""
+        if not self.has_primary or not docs:
+            return
+        with self._lock:
+            buf = self._failover_append_buffer.setdefault(collection_name, [])
+            buf.extend(_strip_id(d) for d in docs)
+            if len(buf) > max_docs:
+                del buf[: len(buf) - max_docs]
+
+    def pending_failover_buffer_count(self) -> int:
+        with self._lock:
+            return sum(len(v) for v in self._failover_append_buffer.values())
 
     def mark_failover(self, exc: Exception) -> None:
         with self._lock:
@@ -477,17 +494,62 @@ class MirroredDatabase:
 
     def command(self, *args: Any, **kwargs: Any) -> Any:
         if self.is_primary_active:
-            return self.primary_db.command(*args, **kwargs)
+            try:
+                return self.primary_db.command(*args, **kwargs)
+            except PyMongoError as exc:
+                # Only trigger failover on transport/network errors, not command-unsupported OperationFailure
+                if "connection" in type(exc).__name__.lower() or "timeout" in type(exc).__name__.lower():
+                    self.mark_failover(exc)
+                else:
+                    raise
         return self.mirror_db.command(*args, **kwargs)
 
-    def sync_collection_to_mirror(self, collection_name: str, *, limit: int | None = None) -> int:
+    def sync_latest_window_to_mirror(self, collection_name: str, *, fallback_limit: int = 600) -> int:
+        """Fast O(1)-window delta sync after a native $merge into risk_snapshots (never scans full history)."""
+        if not self.is_primary_active:
+            return 0
+        try:
+            p_coll = self.primary_db[collection_name]
+            m_coll = self.mirror_db[collection_name]
+            latest = p_coll.find_one({}, {"window_end": 1, "_id": 0}, sort=[("window_end", -1)])
+            if latest and latest.get("window_end") is not None:
+                we = latest["window_end"]
+                docs = list(p_coll.find({"window_end": we}, {"_id": 0}))
+                ops = [
+                    ReplaceOne(
+                        {"asset_id": d["asset_id"], "window_end": d["window_end"]},
+                        _strip_id(d),
+                        upsert=True,
+                    )
+                    for d in docs
+                    if "asset_id" in d and "window_end" in d
+                ]
+                if ops:
+                    _apply_bulk_ops_fallback(m_coll, ops)
+                self.last_sync_utc = datetime.now(timezone.utc)
+                return len(ops)
+            return self.sync_collection_to_mirror(collection_name, limit=fallback_limit, sort_field="window_end")
+        except Exception as exc:
+            logger.debug(
+                "Delta mirror window sync failed; falling back to bounded sync",
+                extra={"collection": collection_name, "reason": str(exc)},
+            )
+            return self.sync_collection_to_mirror(collection_name, limit=fallback_limit, sort_field="window_end")
+
+    def sync_collection_to_mirror(
+        self,
+        collection_name: str,
+        *,
+        limit: int | None = None,
+        sort_field: str = "timestamp",
+    ) -> int:
         """Refresh a single collection in the in-memory mirror from Primary MongoDB."""
         if not self.is_primary_active:
             return 0
         try:
             cursor = self.primary_db[collection_name].find({}, {"_id": 0})
             if limit is not None:
-                cursor = cursor.sort("timestamp", -1).limit(max(1, int(limit)))
+                cursor = cursor.sort(sort_field, -1).limit(max(1, int(limit)))
             docs = list(cursor)
             if limit is not None:
                 docs.reverse()
@@ -509,25 +571,26 @@ class MirroredDatabase:
         settings: GridSettings | None = None,
         *,
         telemetry_limit: int = 5000,
+        risk_limit: int = 600,
     ) -> dict[str, Any]:
-        """Hydrate all managed collections from MongoDB Primary into the in-memory backup."""
+        """Hydrate managed collections from MongoDB Primary into the bounded in-memory hot backup."""
         cfg = settings or get_settings()
         if not self.is_primary_active:
             return {"ok": False, "reason": "primary_inactive", "synced": {}}
         existing = set(self.primary_db.list_collection_names())
-        managed_specs: list[tuple[str, int | None]] = [
-            (cfg.topology_collection, None),
-            (cfg.risk_collection, None),
-            (cfg.incidents_collection, None),
-            (cfg.oncall_collection, None),
-            (cfg.control_state_collection, None),
-            (cfg.external_feeds_collection, 250),
-            (cfg.telemetry_collection, telemetry_limit),
+        managed_specs: list[tuple[str, int | None, str]] = [
+            (cfg.topology_collection, None, "updated_at"),
+            (cfg.risk_collection, risk_limit, "window_end"),
+            (cfg.incidents_collection, None, "updated_at"),
+            (cfg.oncall_collection, None, "contact_id"),
+            (cfg.control_state_collection, None, "updated_at"),
+            (cfg.external_feeds_collection, 250, "timestamp"),
+            (cfg.telemetry_collection, telemetry_limit, "timestamp"),
         ]
         synced: dict[str, int] = {}
-        for coll_name, lim in managed_specs:
+        for coll_name, lim, sfield in managed_specs:
             if coll_name in existing:
-                synced[coll_name] = self.sync_collection_to_mirror(coll_name, limit=lim)
+                synced[coll_name] = self.sync_collection_to_mirror(coll_name, limit=lim, sort_field=sfield)
             else:
                 synced[coll_name] = 0
         self.last_sync_utc = datetime.now(timezone.utc)
@@ -550,7 +613,7 @@ class MirroredDatabase:
             return False
 
     def resync_mirror_to_primary(self, settings: GridSettings | None = None) -> dict[str, Any]:
-        """Idempotently push in-memory backup state back up to MongoDB Primary."""
+        """Idempotently push in-memory backup state + failover buffer back up to MongoDB Primary."""
         cfg = settings or get_settings()
         if self.primary_db is None:
             return {"ok": False, "reason": "no_primary_configured"}
@@ -577,10 +640,31 @@ class MirroredDatabase:
                 _apply_bulk_ops_fallback(self.primary_db[coll_name], ops)
             pushed[coll_name] = len(ops)
 
+        # Replay any append-only telemetry / external feed docs captured during Atlas outage
+        with self._lock:
+            pending_buffers = {k: list(v) for k, v in self._failover_append_buffer.items() if v}
+        replayed_append = 0
+        for cname, bdocs in pending_buffers.items():
+            if not bdocs:
+                continue
+            try:
+                self.primary_db[cname].insert_many([copy.deepcopy(d) for d in bdocs], ordered=False)
+                pushed[cname] = pushed.get(cname, 0) + len(bdocs)
+                replayed_append += len(bdocs)
+                with self._lock:
+                    self._failover_append_buffer[cname] = []
+            except Exception as exc:
+                logger.warning("Failover buffer replay skipped", extra={"collection": cname, "reason": str(exc)})
+
         with self._lock:
             self.mirror_only_writes = 0
             self.last_sync_utc = datetime.now(timezone.utc)
-        return {"ok": True, "pushed": pushed, "total_pushed": sum(pushed.values())}
+        return {
+            "ok": True,
+            "pushed": pushed,
+            "replayed_append": replayed_append,
+            "total_pushed": sum(pushed.values()),
+        }
 
     def mirror_health_summary(self, settings: GridSettings | None = None) -> dict[str, Any]:
         """Return primary vs. in-memory backup parity metrics and failover health."""
@@ -594,6 +678,7 @@ class MirroredDatabase:
             cfg.control_state_collection,
             cfg.external_feeds_collection,
         ]
+        hot_cache_capped = {cfg.telemetry_collection, cfg.risk_collection, cfg.external_feeds_collection}
         primary_existing = set(self.primary_db.list_collection_names()) if self.is_primary_active else set()
         mirror_existing = set(self.mirror_db.list_collection_names())
 
@@ -605,20 +690,22 @@ class MirroredDatabase:
             m_cnt = int(self.mirror_db[cname].count_documents({})) if cname in mirror_existing else 0
             total_primary += p_cnt
             total_mirror += m_cnt
+            if self.is_primary_active and p_cnt == m_cnt:
+                status_lbl = "IN SYNC"
+            elif self.is_primary_active and m_cnt > 0 and cname in hot_cache_capped:
+                status_lbl = f"HOT CACHE ({m_cnt:,})"
+            elif self.is_primary_active and m_cnt > 0:
+                status_lbl = "MIRRORED"
+            elif self.has_primary:
+                status_lbl = "FAILOVER ACTIVE"
+            else:
+                status_lbl = "RAM ONLY"
             per_collection.append(
                 {
                     "Collection": cname,
                     "MongoDB Atlas": p_cnt if self.has_primary else None,
                     "In-Memory Backup": m_cnt,
-                    "Status": (
-                        "IN SYNC"
-                        if (self.is_primary_active and p_cnt == m_cnt)
-                        else "HOT CACHE"
-                        if (self.is_primary_active and m_cnt > 0)
-                        else "FAILOVER ACTIVE"
-                        if self.has_primary
-                        else "RAM ONLY"
-                    ),
+                    "Status": status_lbl,
                 }
             )
 
@@ -636,6 +723,7 @@ class MirroredDatabase:
             "failover_active": self.failover_active,
             "dual_writes_total": self.dual_writes_total,
             "mirror_only_writes": self.mirror_only_writes,
+            "pending_failover_buffer": self.pending_failover_buffer_count(),
             "mirror_fallbacks_total": self.mirror_fallbacks_total,
             "total_primary_docs": total_primary,
             "total_mirror_docs": total_mirror,

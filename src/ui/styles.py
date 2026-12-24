@@ -307,6 +307,7 @@ ISA101_SCADA_CSS = """
     .st-key-btn_l3_ack button,
     .st-key-btn_l3_ntfy button,
     .st-key-btn_l4_live_explain button,
+    .st-key-btn_l4_health_check button,
     .st-key-btn_l4_hydrate button {
         border: 1px solid rgba(56, 189, 248, 0.62) !important;
         background-color: rgba(56, 189, 248, 0.12) !important;
@@ -317,6 +318,7 @@ ISA101_SCADA_CSS = """
     .st-key-btn_l3_ack button:hover:not(:disabled),
     .st-key-btn_l3_ntfy button:hover:not(:disabled),
     .st-key-btn_l4_live_explain button:hover:not(:disabled),
+    .st-key-btn_l4_health_check button:hover:not(:disabled),
     .st-key-btn_l4_hydrate button:hover:not(:disabled) {
         border-color: #38BDF8 !important;
         background-color: rgba(56, 189, 248, 0.24) !important;

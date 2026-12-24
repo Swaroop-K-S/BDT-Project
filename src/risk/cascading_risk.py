@@ -195,14 +195,21 @@ def propagate_cascading_risk(
     topo_coll = get_topology_collection(db=db, settings=cfg)
 
     query: dict[str, Any] = {}
-    if window_end is not None:
-        query["window_end"] = window_end.astimezone(timezone.utc)
     if zone_type:
         query["zone_type"] = zone_type
-
-    raw_snaps = list(
-        risk_coll.find(query, {"_id": 0}).sort([("window_end", DESCENDING), ("asset_id", 1)])
-    )
+    if window_end is not None:
+        query["window_end"] = window_end.astimezone(timezone.utc)
+        raw_snaps = list(
+            risk_coll.find(query, {"_id": 0}).sort([("window_end", DESCENDING), ("asset_id", 1)])
+        )
+    else:
+        latest_doc = risk_coll.find_one(query, {"window_end": 1, "_id": 0}, sort=[("window_end", DESCENDING)])
+        if latest_doc and latest_doc.get("window_end") is not None:
+            raw_snaps = list(
+                risk_coll.find({**query, "window_end": latest_doc["window_end"]}, {"_id": 0}).sort("asset_id", 1)
+            )
+        else:
+            raw_snaps = []
     latest_by_asset: dict[str, dict[str, Any]] = {}
     for doc in raw_snaps:
         aid = str(doc["asset_id"])

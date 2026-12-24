@@ -704,10 +704,26 @@ class KptclSldcCollector:
             self._last_valid_freq_hz = mongo_prev.grid_freq_hz
 
         if not self.offline_only:
-            home_html = self._http_get(self.home_url)
-            snap_html = self._http_get(self.snapshot_url)
-            bescom_html = self._http_get(self.bescom_url)
-            volt_html = self._http_get(self.maxminvolt_url)
+            from concurrent.futures import ThreadPoolExecutor
+
+            urls = {
+                "home": self.home_url,
+                "snap": self.snapshot_url,
+                "bescom": self.bescom_url,
+                "volt": self.maxminvolt_url,
+            }
+            fetched: dict[str, str | None] = {}
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futs = {key: pool.submit(self._http_get, u) for key, u in urls.items()}
+                for key, fut in futs.items():
+                    try:
+                        fetched[key] = fut.result(timeout=self.timeout_seconds + 1.5)
+                    except Exception:
+                        fetched[key] = None
+            home_html = fetched.get("home")
+            snap_html = fetched.get("snap")
+            bescom_html = fetched.get("bescom")
+            volt_html = fetched.get("volt")
 
             home_data = parse_kptcl_home_html(home_html) if home_html else {}
             snap_data = parse_kptcl_snapshot_html(snap_html) if snap_html else {}

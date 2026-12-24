@@ -24,6 +24,7 @@ from src.ui.components import (
 )
 from src.ui.data import (
     build_feeder_rollup_df,
+    compact_historical_snapshots,
     execute_control_action,
     get_live_collection_stats,
     load_asset_telemetry_df,
@@ -31,6 +32,7 @@ from src.ui.data import (
     load_benchmark_report_markdown,
     load_kptcl_history_df,
     run_live_atlas_explain_profiler,
+    run_system_health_diagnostics,
     send_test_ntfy_alert,
     sync_live_grid_feeds_now,
 )
@@ -43,11 +45,14 @@ from src.ui.styles import (
 )
 
 
-def _rerun_control_room() -> None:
-    """Rerun the active control-room fragment, falling back to full rerun outside fragment context."""
+def _rerun_control_room(*, full: bool = True) -> None:
+    """Rerun the control room so sidebar dual-write card, header, and tabs stay atomically synchronized."""
     import streamlit as st
     from streamlit.errors import StreamlitAPIException
 
+    if full:
+        st.rerun()
+        return
     try:
         st.rerun(scope="fragment")
     except StreamlitAPIException:
@@ -151,7 +156,10 @@ def render_tab_l1_overview(
     # Fault & Mitigation Dispatch Bar (with live KPTCL + Open-Meteo sync)
     ctrl_state = get_control_state(db, settings)
     current_mode = str(ctrl_state.get("scenario_mode", "normal"))
-    feeder_choices = sorted(risk_df["feeder_id"].dropna().unique().tolist())
+    feeder_choices = sorted(
+        risk_df["feeder_id"].dropna().unique().tolist(),
+        key=lambda f: (0 if str(f).startswith("FDR11-") else 1 if str(f).startswith("FDR33-") else 2, str(f)),
+    )
     default_target = ctrl_state.get("target_feeder_id")
     default_idx = feeder_choices.index(default_target) if default_target in feeder_choices else 0
     use_offline_only = not live_feeds_enabled
@@ -1496,7 +1504,7 @@ def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
         sync_ts = ms.get("last_sync_utc")
         sync_str = sync_ts.strftime("%H:%M:%S UTC") if isinstance(sync_ts, datetime) else "BOOTSTRAPPED"
         with st.container(border=True):
-            mh_col, mb1, mb2 = st.columns([3.0, 1.15, 1.15])
+            mh_col, mb1, mb2, mb3 = st.columns([2.4, 1.05, 1.05, 1.05])
             with mh_col:
                 render_panel_header(
                     "UNIFIED DUAL-WRITE // ATLAS + RAM BACKUP",
@@ -1536,7 +1544,10 @@ def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
                     st.session_state["l4_mirror_feedback"] = {
                         "tone": "ok",
                         "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
-                        "message": f"RESYNCED TO ATLAS -- idempotently upserted {rres['total_pushed']:,} keyed documents.",
+                        "message": (
+                            f"RESYNCED TO ATLAS -- upserted {rres['total_pushed']:,} docs "
+                            f"(replayed {rres.get('replayed_append', 0):,} buffered failover docs)."
+                        ),
                     }
                 else:
                     st.session_state["l4_mirror_feedback"] = {
@@ -1545,17 +1556,60 @@ def render_tab_l4_engine(*, db: Any, settings: GridSettings) -> None:
                         "message": f"RESYNC FAILED -- {rres.get('reason', 'atlas unreachable')}.",
                     }
                 _rerun_control_room()
+            if mb3.button(
+                "Compact Old Snapshots",
+                key="btn_l4_compact",
+                width="stretch",
+            ):
+                with st.spinner("Compacting stale historical risk_snapshots (retaining latest 20 windows)..."):
+                    cres = compact_historical_snapshots(db, settings, keep_latest_windows=20)
+                if cres.get("ok"):
+                    st.session_state["l4_mirror_feedback"] = {
+                        "tone": "ok",
+                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "message": f"STORAGE COMPACTED -- {cres['message']}",
+                    }
+                else:
+                    st.session_state["l4_mirror_feedback"] = {
+                        "tone": "critical",
+                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                        "message": f"COMPACT FAILED -- {cres.get('error', 'unknown error')}",
+                    }
+                _rerun_control_room()
 
             render_feedback_banner(st.session_state.get("l4_mirror_feedback"))
             st.caption(
                 f"Mode: {ms['mode_label']}  |  Primary Docs: {ms['total_primary_docs']:,}  |  "
                 f"RAM Backup Docs: {ms['total_mirror_docs']:,}  |  Dual-Writes: {ms['dual_writes_total']:,}  |  "
-                f"RAM-Only Writes: {ms['mirror_only_writes']:,}  |  Failovers: {ms['mirror_fallbacks_total']:,}"
+                f"Failover Buffer: {ms.get('pending_failover_buffer', 0):,}  |  Failovers: {ms['mirror_fallbacks_total']:,}"
             )
             parity_df = pd.DataFrame(ms["collections"])
             if not ms["has_primary"] and "MongoDB Atlas" in parity_df.columns:
                 parity_df["MongoDB Atlas"] = "--"
             st.dataframe(parity_df, width="stretch", hide_index=True)
+
+    st.space("small")
+
+    # End-to-End Connection & Pipeline Health Verifier Matrix
+    with st.container(border=True):
+        hh_col, hb_col = st.columns([3.8, 1.4])
+        with hh_col:
+            health_res = st.session_state.get("l4_health_diag")
+            if not isinstance(health_res, dict):
+                health_res = run_system_health_diagnostics(db, settings)
+                st.session_state["l4_health_diag"] = health_res
+            render_panel_header(
+                "END-TO-END CONNECTION & PIPELINE HEALTH MATRIX",
+                f"{'ALL SYSTEMS HEALTHY' if health_res.get('ok') else 'CHECK SUBSYSTEMS'} // {health_res.get('checked_at_utc', '')}",
+                meta_tone="ok" if health_res.get("ok") else "watch",
+            )
+        if hb_col.button("Run Live Health Check", key="btn_l4_health_check", width="stretch"):
+            with st.spinner("Probing MongoDB Atlas RTT, RAM backup parity, live feeds, and pipelines..."):
+                st.session_state["l4_health_diag"] = run_system_health_diagnostics(db, settings)
+            _rerun_control_room()
+        health_rows = st.session_state.get("l4_health_diag", {}).get("rows") or []
+        if health_rows:
+            st.dataframe(pd.DataFrame(health_rows), width="stretch", hide_index=True)
 
     st.space("small")
 

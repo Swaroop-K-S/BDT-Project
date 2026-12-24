@@ -109,9 +109,15 @@ def _select_fault_asset_ids(
     target_sub = control_state.get("target_substation_id")
 
     if target_fdr:
-        matched = {a.asset_id for a in assets if a.feeder_id == target_fdr or a.asset_id == target_fdr}
+        matched = {
+            a.asset_id
+            for a in assets
+            if a.feeder_id == target_fdr or a.asset_id == target_fdr or a.upstream_feeder_id == target_fdr
+        }
+        # If an upstream 33kV feeder or substation bus is targeted, also include direct child transformers
         if matched:
-            return matched
+            extra = {a.asset_id for a in assets if a.feeder_id in matched or a.upstream_feeder_id in matched}
+            return matched | extra
     if target_sub:
         matched = {a.asset_id for a in assets if a.substation_id == target_sub}
         if matched:
@@ -213,7 +219,16 @@ def ensure_realtime_bootstrap(
     seed: int = 42,
 ) -> list[GridAsset]:
     """Ensure collections, topology, on-call contacts, and initial control state exist."""
-    initialize_collections(db, settings)
+    existing = set(db.list_collection_names())
+    required = {
+        settings.topology_collection,
+        settings.telemetry_collection,
+        settings.risk_collection,
+        settings.incidents_collection,
+        settings.control_state_collection,
+    }
+    if not required.issubset(existing):
+        initialize_collections(db, settings)
     topo_coll = get_topology_collection(db=db, settings=settings)
     docs = list(topo_coll.find({}, {"_id": 0}))
     if docs:

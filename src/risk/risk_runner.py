@@ -723,6 +723,7 @@ def run_risk_pipeline(
     if mode == "auto":
         effective_mode = "python_fallback" if _is_mongomock_db(db) else "merge"
 
+    write_stats: dict[str, int] | None = None
     if effective_mode == "merge":
         pipeline = build_risk_pipeline(
             window_start=window_start,
@@ -733,9 +734,18 @@ def run_risk_pipeline(
             rolling_window_minutes=rolling_window_minutes,
             include_merge=True,
         )
-        list(get_telemetry_collection(db=db, settings=cfg).aggregate(pipeline, allowDiskUse=True))
-        write_stats = None
-    else:
+        try:
+            list(get_telemetry_collection(db=db, settings=cfg).aggregate(pipeline, allowDiskUse=True))
+        except Exception as exc:
+            if not _is_mongomock_db(db):
+                raise
+            logger.warning(
+                "Native $merge failed over to RAM hot backup; completing risk assessment via python_fallback",
+                extra={"reason": f"{type(exc).__name__}: {exc}"},
+            )
+            effective_mode = "python_fallback"
+
+    if effective_mode != "merge":
         docs = _compute_windowed_snapshots_fallback(
             db=db,
             window_start=window_start,

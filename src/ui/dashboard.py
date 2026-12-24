@@ -37,6 +37,7 @@ from src.ui.data import (
     build_demo_database,
     build_feeder_rollup_df,
     can_trigger_live_actions,
+    compact_historical_snapshots,
     compute_kpis,
     create_live_feed_collectors,
     create_unified_mirrored_database,
@@ -50,6 +51,7 @@ from src.ui.data import (
     load_kptcl_history_df,
     reset_demo_state,
     run_live_atlas_explain_profiler,
+    run_system_health_diagnostics,
     send_test_ntfy_alert,
     sync_live_grid_feeds_now,
     trigger_risk_pipeline_safe,
@@ -80,6 +82,7 @@ __all__ = [
     "build_demo_database",
     "build_feeder_rollup_df",
     "can_trigger_live_actions",
+    "compact_historical_snapshots",
     "compute_kpis",
     "create_live_feed_collectors",
     "create_unified_mirrored_database",
@@ -96,6 +99,7 @@ __all__ = [
     "render_streamlit_app",
     "reset_demo_state",
     "run_live_atlas_explain_profiler",
+    "run_system_health_diagnostics",
     "send_test_ntfy_alert",
     "sync_live_grid_feeds_now",
     "trigger_risk_pipeline_safe",
@@ -513,6 +517,8 @@ def render_streamlit_app() -> None:
             if "_last_auto_tick_ts" not in st.session_state:
                 st.session_state["_last_auto_tick_ts"] = now_ts
             elif (now_ts - last_tick) >= max(55.0, float(refresh_interval_s) - 2.0):
+                # Stamp BEFORE polling so overlapping fragment ticks never trigger a rerun storm
+                st.session_state["_last_auto_tick_ts"] = now_ts
                 sync_live_grid_feeds_now(
                     db,
                     settings,
@@ -521,7 +527,8 @@ def render_streamlit_app() -> None:
                     weather_collector=weather_collector,
                     force_refresh=False,
                 )
-                st.session_state["_last_auto_tick_ts"] = now_ts
+                st.session_state["_last_auto_tick_ts"] = datetime.now(timezone.utc).timestamp()
+                st.rerun()
 
         frames = _load_dashboard_frames(db, settings, zone_type=None)
         risk_df = frames["risk_df"]

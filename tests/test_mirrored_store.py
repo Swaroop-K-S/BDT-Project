@@ -52,6 +52,10 @@ class _FailingCollectionProxy:
         self._guard()
         return self._inner.delete_one(*args, **kwargs)
 
+    def delete_many(self, *args: Any, **kwargs: Any) -> Any:
+        self._guard()
+        return self._inner.delete_many(*args, **kwargs)
+
     def bulk_write(self, *args: Any, **kwargs: Any) -> Any:
         self._guard()
         return self._inner.bulk_write(*args, **kwargs)
@@ -209,3 +213,87 @@ def test_mirrored_store_cli_help_and_dry_run() -> None:
             check=False,
         )
         assert proc.returncode == 0, f"mirrored_store {flag} failed: {proc.stderr}"
+
+
+def test_failover_buffer_replay_delta_sync_compaction_and_health_diagnostics() -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from src.ui.data import (
+        compact_historical_snapshots,
+        execute_control_action,
+        run_system_health_diagnostics,
+    )
+
+    settings = GridSettings()
+    raw_primary = mongomock.MongoClient(tz_aware=True)[settings.mongodb_db]
+    failing_primary = _FailingDatabaseProxy(raw_primary)
+    mirror = mongomock.MongoClient(tz_aware=True)[settings.mongodb_db]
+    unified = MirroredDatabase(failing_primary, mirror, db_name=settings.mongodb_db)
+
+    # 1. Failover append buffer captures telemetry + external feeds and replays on Atlas reconnect
+    failing_primary.state["down"] = True
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    unified[settings.external_feeds_collection].insert_one(
+        {"timestamp": now, "source": "kptcl_sldc", "status": "LIVE", "payload": {"state_demand_mw": 15000.0}}
+    )
+    unified[settings.telemetry_collection].insert_many(
+        [{"timestamp": now, "metadata": {"asset_id": "SUB-01"}, "load_mw": 25.0}]
+    )
+    assert unified.pending_failover_buffer_count() == 2
+
+    failing_primary.state["down"] = False
+    resync = unified.resync_mirror_to_primary(settings)
+    assert resync["ok"] is True
+    assert resync["replayed_append"] == 2
+    assert unified.pending_failover_buffer_count() == 0
+    assert raw_primary[settings.external_feeds_collection].count_documents({}) == 1
+    assert raw_primary[settings.telemetry_collection].count_documents({}) == 1
+
+    # 2. Delta window sync pulls only the latest window_end slice cleanly
+    old_win = now - timedelta(minutes=10)
+    new_win = now
+    raw_primary[settings.risk_collection].insert_many(
+        [
+            {"asset_id": "A1", "window_end": old_win, "risk_score": 10.0},
+            {"asset_id": "A1", "window_end": new_win, "risk_score": 88.5},
+        ]
+    )
+    synced_n = unified.sync_latest_window_to_mirror(settings.risk_collection)
+    assert synced_n == 1
+    assert mirror[settings.risk_collection].find_one({"asset_id": "A1", "window_end": new_win})["risk_score"] == 88.5
+
+    # 3. Compact historical snapshots prunes old windows while retaining the latest N
+    for i in range(1, 6):
+        unified[settings.risk_collection].replace_one(
+            {"asset_id": "A1", "window_end": now - timedelta(minutes=i * 5)},
+            {"asset_id": "A1", "window_end": now - timedelta(minutes=i * 5), "risk_score": 15.0 + i},
+            upsert=True,
+        )
+    comp = compact_historical_snapshots(unified, settings, keep_latest_windows=2)
+    assert comp["ok"] is True
+    assert comp["deleted_docs"] >= 4
+    assert unified[settings.risk_collection].count_documents({}) == 2
+
+    # 4. End-to-end health diagnostics & 11kV feeder fault dispatch with upstream cascading
+    ram_unified = create_unified_mirrored_database(
+        settings,
+        live_reachable=False,
+        fault_profile="normal",
+        use_real_osm=True,
+        use_live_feeds=False,
+    )
+    cycle = execute_control_action(
+        ram_unified,
+        settings,
+        scenario_mode="overload_fault",
+        target_feeder="FDR11-COM-01-01-01",
+        operator_name="qa-shift",
+        offline_only=True,
+    )
+    assert cycle["scenario_mode"] == "overload_fault"
+    assert cycle["risk_level_counts"].get("CRITICAL", 0) + cycle["risk_level_counts"].get("HIGH", 0) >= 1
+
+    health = run_system_health_diagnostics(ram_unified, settings)
+    assert len(health["rows"]) == 6
+    assert any(r["Subsystem"] == "In-Memory Hot Backup" for r in health["rows"])
+    assert any(r["Subsystem"] == "Risk + $graphLookup Pipeline" and r["Status"] == "HEALTHY" for r in health["rows"])

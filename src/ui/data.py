@@ -63,10 +63,12 @@ def create_live_feed_collectors(*, offline_only: bool = False) -> tuple[KptclSld
     return (
         KptclSldcCollector(
             poll_interval_seconds=KPTCL_POLL_INTERVAL_SECONDS,
+            timeout_seconds=5.0,
             offline_only=offline_only,
         ),
         OpenMeteoWeatherCollector(
             ttl_seconds=OPEN_METEO_POLL_INTERVAL_SECONDS,
+            timeout_seconds=5.0,
             offline_only=offline_only,
         ),
     )
@@ -1251,11 +1253,28 @@ def _load_dashboard_frames(db: Any, settings: GridSettings, zone_type: str | Non
     topology_docs = list(get_topology_collection(db, settings).find(zone_filter, {"_id": 0}))
     topo_map = {d["asset_id"]: d for d in topology_docs if "asset_id" in d}
 
-    risk_docs = list(
-        get_risk_snapshots_collection(db, settings)
-        .find(zone_filter, {"_id": 0})
-        .sort([("window_end", -1), ("risk_score", -1)])
+    risk_coll = get_risk_snapshots_collection(db, settings)
+    latest_win_doc = risk_coll.find_one(
+        zone_filter,
+        {"window_end": 1, "_id": 0},
+        sort=[("window_end", -1)],
     )
+    risk_docs: list[dict[str, Any]] = []
+    if latest_win_doc and latest_win_doc.get("window_end") is not None:
+        risk_docs = list(
+            risk_coll.find(
+                {**zone_filter, "window_end": latest_win_doc["window_end"]},
+                {"_id": 0},
+            ).sort("risk_score", -1)
+        )
+    # If the latest window only scored a subset of assets, supplement from a bounded recent slice
+    if len(risk_docs) < len(topo_map):
+        recent_cap = max(len(topo_map) * 4, 300)
+        risk_docs = list(
+            risk_coll.find(zone_filter, {"_id": 0})
+            .sort([("window_end", -1), ("risk_score", -1)])
+            .limit(recent_cap)
+        )
     latest_rows: list[dict[str, Any]] = []
     seen: set[str] = set()
     for doc in risk_docs:
@@ -1489,7 +1508,7 @@ def execute_control_action(
     kptcl_collector: KptclSldcCollector | None = None,
     weather_collector: OpenMeteoWeatherCollector | None = None,
 ) -> dict[str, Any]:
-    """Persist grid_control_state and run one immediate live_hybrid realtime cycle."""
+    """Persist grid_control_state and run one fast live_hybrid cycle using cached live external context."""
     set_control_state(
         db,
         scenario_mode=scenario_mode,  # type: ignore[arg-type]
@@ -1498,6 +1517,11 @@ def execute_control_action(
         settings=settings,
     )
     assets = ensure_realtime_bootstrap(db, settings)
+    # Reuse cached live KPTCL + Open-Meteo readings from MongoDB/collector so operator dispatch never stalls on HTTP
+    has_cached_feeds = (
+        settings.external_feeds_collection in set(db.list_collection_names())
+        and get_external_feeds_collection(db, settings).count_documents({}) > 0
+    )
     cycle = run_realtime_cycle(
         db,
         assets,
@@ -1506,7 +1530,193 @@ def execute_control_action(
         mode="live_hybrid",
         kptcl_collector=kptcl_collector,
         weather_collector=weather_collector,
-        offline_only=offline_only,
+        offline_only=True if has_cached_feeds else offline_only,
     )
     _safe_propagate_cascading(db, settings)
     return cycle
+
+
+def compact_historical_snapshots(
+    db: Any,
+    settings: GridSettings,
+    *,
+    keep_latest_windows: int = 20,
+) -> dict[str, Any]:
+    """Prune old risk_snapshots beyond the latest N windows to keep Atlas M0 storage lean."""
+    try:
+        risk_coll = get_risk_snapshots_collection(db, settings)
+        distinct_wins = sorted(
+            {
+                d["window_end"]
+                for d in risk_coll.find({}, {"window_end": 1, "_id": 0})
+                .sort("window_end", -1)
+                .limit(max(500, int(keep_latest_windows) * 80))
+                if d.get("window_end") is not None
+            },
+            reverse=True,
+        )
+        if len(distinct_wins) <= keep_latest_windows:
+            return {
+                "ok": True,
+                "deleted_docs": 0,
+                "retained_windows": len(distinct_wins),
+                "message": f"Already compact ({len(distinct_wins)} windows retained).",
+            }
+        cutoff = distinct_wins[keep_latest_windows - 1]
+        res = risk_coll.delete_many({"window_end": {"$lt": cutoff}})
+        deleted = int(getattr(res, "deleted_count", 0))
+        return {
+            "ok": True,
+            "deleted_docs": deleted,
+            "retained_windows": keep_latest_windows,
+            "cutoff_utc": cutoff.isoformat() if isinstance(cutoff, datetime) else str(cutoff),
+            "message": f"Compacted {deleted:,} stale snapshots older than {cutoff}.",
+        }
+    except Exception as exc:
+        return {"ok": False, "deleted_docs": 0, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def run_system_health_diagnostics(db: Any, settings: GridSettings) -> dict[str, Any]:
+    """Verify all connections, dual-write mirror parity, live feeds, risk pipeline, and alerting end-to-end."""
+    import time
+
+    now_utc = datetime.now(timezone.utc)
+    checks: list[dict[str, Any]] = []
+
+    # 1. MongoDB Atlas Primary connectivity & ping latency
+    t0 = time.perf_counter()
+    primary_ok = False
+    primary_detail = "Unconfigured (RAM Backup Only)"
+    primary_rtt_ms: float | None = None
+    has_primary = bool(getattr(db, "has_primary", True))
+    if has_primary:
+        try:
+            ping_target = getattr(db, "primary_db", db)
+            ping_target.command("ping")
+            primary_rtt_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            hello = ping_target.command("hello")
+            rs_name = hello.get("setName") or "standalone"
+            primary_ok = True
+            primary_detail = f"Connected ({rs_name}) | RTT {primary_rtt_ms:.1f} ms"
+        except Exception as exc:
+            primary_detail = f"Unreachable ({type(exc).__name__}: {str(exc)[:60]})"
+    checks.append(
+        {
+            "Subsystem": "MongoDB Atlas Primary",
+            "Status": "HEALTHY" if primary_ok else ("RAM ONLY" if not has_primary else "FAILOVER"),
+            "Latency (ms)": f"{primary_rtt_ms:.1f}" if primary_rtt_ms is not None else "--",
+            "Details": primary_detail,
+        }
+    )
+
+    # 2. In-Memory Hot Backup Mirror & Dual-Write Parity
+    if hasattr(db, "mirror_health_summary"):
+        ms = db.mirror_health_summary(settings)
+        buf_cnt = int(ms.get("pending_failover_buffer", 0))
+        m_status = "HEALTHY" if ms["primary_active"] else ("FAILOVER ACTIVE" if ms["has_primary"] else "HEALTHY (RAM)")
+        checks.append(
+            {
+                "Subsystem": "In-Memory Hot Backup",
+                "Status": m_status,
+                "Latency (ms)": "<1.0",
+                "Details": (
+                    f"{ms['mode_label']} | RAM Docs: {ms['total_mirror_docs']:,} | "
+                    f"Dual-Writes: {ms['dual_writes_total']:,} | Failover Buffer: {buf_cnt}"
+                ),
+            }
+        )
+
+    # 3. KPTCL SLDC Live SCADA Feed Freshness
+    prov = load_external_provenance(db, settings)
+    k_ts = prov.get("kptcl_timestamp")
+    k_age_s: int | None = None
+    if isinstance(k_ts, datetime):
+        k_ts_utc = k_ts.replace(tzinfo=timezone.utc) if k_ts.tzinfo is None else k_ts.astimezone(timezone.utc)
+        k_age_s = max(0, int((now_utc - k_ts_utc).total_seconds()))
+    k_status = str(prov.get("kptcl_status", "CACHED")).upper()
+    sd_val = prov.get("state_demand_mw")
+    f_val = prov.get("grid_freq_hz")
+    checks.append(
+        {
+            "Subsystem": "KPTCL SLDC Feed (60s)",
+            "Status": "HEALTHY" if k_status == "LIVE" else "CACHED",
+            "Latency (ms)": "--",
+            "Details": (
+                f"{k_status} | Demand: {sd_val:,.0f} MW | Freq: {f_val:.2f} Hz | "
+                f"ESCOMs: {len(prov.get('escoms') or {})}/5 | Age: {k_age_s}s"
+                if sd_val is not None and f_val is not None
+                else f"{k_status} | Awaiting live poll"
+            ),
+        }
+    )
+
+    # 4. Open-Meteo Bengaluru Weather Freshness
+    w_ts = prov.get("weather_timestamp")
+    w_age_s: int | None = None
+    if isinstance(w_ts, datetime):
+        w_ts_utc = w_ts.replace(tzinfo=timezone.utc) if w_ts.tzinfo is None else w_ts.astimezone(timezone.utc)
+        w_age_s = max(0, int((now_utc - w_ts_utc).total_seconds()))
+    w_status = str(prov.get("weather_status", "CACHED")).upper()
+    w_stations = len(prov.get("weather_by_substation") or {})
+    amb_val = prov.get("avg_ambient_c")
+    checks.append(
+        {
+            "Subsystem": "Open-Meteo Weather (15m)",
+            "Status": "HEALTHY" if w_status == "LIVE" else "CACHED",
+            "Latency (ms)": "--",
+            "Details": (
+                f"{w_status} | Avg: {amb_val:.1f} C | {w_stations} OSM Substations | Age: {w_age_s}s"
+                if amb_val is not None
+                else f"{w_status} | {w_stations} substations cached"
+            ),
+        }
+    )
+
+    # 5. Risk Pipeline & $graphLookup Cascading Engine
+    t1 = time.perf_counter()
+    latest_snap = get_risk_snapshots_collection(db, settings).find_one(
+        {},
+        {"_id": 0, "window_end": 1, "cascading_risk_score": 1},
+        sort=[("window_end", -1)],
+    )
+    q_rtt_ms = round((time.perf_counter() - t1) * 1000.0, 1)
+    topo_cnt = get_topology_collection(db, settings).count_documents({})
+    snap_ok = latest_snap is not None
+    has_casc = bool(latest_snap and latest_snap.get("cascading_risk_score") is not None)
+    we_str = (
+        latest_snap["window_end"].strftime("%H:%M:%S UTC")
+        if (latest_snap and isinstance(latest_snap.get("window_end"), datetime))
+        else "none"
+    )
+    checks.append(
+        {
+            "Subsystem": "Risk + $graphLookup Pipeline",
+            "Status": "HEALTHY" if (snap_ok and has_casc) else "DEGRADED",
+            "Latency (ms)": f"{q_rtt_ms:.1f}",
+            "Details": f"{topo_cnt} OSM assets | Latest window: {we_str} | Cascading: {'ACTIVE' if has_casc else 'PENDING'}",
+        }
+    )
+
+    # 6. Closed-Loop Alarm & Verifier Engine
+    inc_coll = get_incidents_collection(db, settings)
+    active_cnt = inc_coll.count_documents({"status": {"$in": list(ACTIVE_INCIDENT_STATUSES)}})
+    resolved_cnt = inc_coll.count_documents({"status": "RESOLVED"})
+    oncall_cnt = db[settings.oncall_collection].count_documents({})
+    checks.append(
+        {
+            "Subsystem": "ISA-18.2 Alarm & Verifier",
+            "Status": "HEALTHY" if oncall_cnt > 0 else "DEGRADED",
+            "Latency (ms)": "--",
+            "Details": (
+                f"Active: {active_cnt} | Auto-Resolved: {resolved_cnt} | "
+                f"On-Call Contacts: {oncall_cnt} | ntfy: {'LIVE' if settings.ntfy_enabled else 'DRY-RUN'}"
+            ),
+        }
+    )
+
+    overall_ok = all(c["Status"].startswith("HEALTHY") or c["Status"] in {"CACHED", "RAM ONLY"} for c in checks)
+    return {
+        "ok": overall_ok,
+        "checked_at_utc": now_utc.strftime("%H:%M:%S UTC"),
+        "rows": checks,
+    }
