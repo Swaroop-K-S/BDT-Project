@@ -200,6 +200,39 @@ def _probe_mongodb_cached(
     return live_reachable, live_error
 
 
+_SHARED_ATLAS_DB_CACHE: dict[tuple[str, bool, bool], Any] = {}
+
+
+def _acquire_shared_atlas_mirrored_db(
+    st_module: Any,
+    db_name: str,
+    real_osm: bool,
+    live_feeds: bool,
+    *,
+    settings: GridSettings,
+    fault_profile: FaultProfile,
+    kptcl_collector: Any,
+    weather_collector: Any,
+) -> Any:
+    """Return a single process-wide Atlas + RAM MirroredDatabase so tabs share one bounded hot backup."""
+    _ = st_module
+    key = (db_name, bool(real_osm), bool(live_feeds))
+    cached = _SHARED_ATLAS_DB_CACHE.get(key)
+    if cached is not None:
+        return cached
+    db = create_unified_mirrored_database(
+        settings,
+        live_reachable=True,
+        fault_profile=fault_profile,
+        use_real_osm=real_osm,
+        use_live_feeds=live_feeds,
+        kptcl_collector=kptcl_collector,
+        weather_collector=weather_collector,
+    )
+    _SHARED_ATLAS_DB_CACHE[key] = db
+    return db
+
+
 def render_streamlit_app() -> None:
     """Orchestrate sidebar controls and fragment-refreshed ISA-101 4-level ADMS body."""
     import streamlit as st
@@ -264,26 +297,17 @@ def render_streamlit_app() -> None:
     # Single Unified Dual-Write Storage Engine: MongoDB Atlas Primary + Always-Warm In-Memory Hot Backup
     if live_reachable:
         db_cache_key = f"_unified_atlas_db_{settings.mongodb_db}"
-
-        @st.cache_resource(show_spinner=False)
-        def _get_shared_atlas_mirrored_db(
-            db_name: str,
-            real_osm: bool,
-            live_feeds: bool,
-        ) -> Any:
-            _ = db_name
-            return create_unified_mirrored_database(
-                settings,
-                live_reachable=True,
+        with st.spinner("Connecting MongoDB Atlas Primary & hydrating In-Memory Hot Backup..."):
+            db = _acquire_shared_atlas_mirrored_db(
+                st,
+                settings.mongodb_db,
+                use_real_osm,
+                live_feeds_enabled,
+                settings=settings,
                 fault_profile=fault_profile,
-                use_real_osm=real_osm,
-                use_live_feeds=live_feeds,
                 kptcl_collector=kptcl_collector,
                 weather_collector=weather_collector,
             )
-
-        with st.spinner("Connecting MongoDB Atlas Primary & hydrating In-Memory Hot Backup..."):
-            db = _get_shared_atlas_mirrored_db(settings.mongodb_db, use_real_osm, live_feeds_enabled)
         if "_last_auto_tick_ts" not in st.session_state:
             st.session_state["_last_auto_tick_ts"] = datetime.now(timezone.utc).timestamp()
     else:
