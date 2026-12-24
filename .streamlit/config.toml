@@ -1,6 +1,12 @@
 [client]
 toolbarMode = "viewer"
 
+[server]
+headless = true
+
+[browser]
+gatherUsageStats = false
+
 [theme]
 base = "dark"
 primaryColor = "#38BDF8"

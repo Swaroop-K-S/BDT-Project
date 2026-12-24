@@ -525,7 +525,8 @@ class MirroredDatabase:
                     if "asset_id" in d and "window_end" in d
                 ]
                 if ops:
-                    _apply_bulk_ops_fallback(m_coll, ops)
+                    with self._lock:
+                        _apply_bulk_ops_fallback(m_coll, ops)
                 self.last_sync_utc = datetime.now(timezone.utc)
                 return len(ops)
             return self.sync_collection_to_mirror(collection_name, limit=fallback_limit, sort_field="window_end")
@@ -553,11 +554,13 @@ class MirroredDatabase:
             docs = list(cursor)
             if limit is not None:
                 docs.reverse()
-            m_coll = self.mirror_db[collection_name]
-            m_coll.delete_many({})
-            if docs:
-                m_coll.insert_many([copy.deepcopy(d) for d in docs], ordered=False)
-            self.last_sync_utc = datetime.now(timezone.utc)
+            cloned = [copy.deepcopy(d) for d in docs]
+            with self._lock:
+                m_coll = self.mirror_db[collection_name]
+                m_coll.delete_many({})
+                if cloned:
+                    m_coll.insert_many(cloned, ordered=False)
+                self.last_sync_utc = datetime.now(timezone.utc)
             return len(docs)
         except Exception as exc:
             logger.debug(

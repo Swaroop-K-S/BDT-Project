@@ -264,32 +264,48 @@ def render_streamlit_app() -> None:
     # Single Unified Dual-Write Storage Engine: MongoDB Atlas Primary + Always-Warm In-Memory Hot Backup
     if live_reachable:
         db_cache_key = f"_unified_atlas_db_{settings.mongodb_db}"
+
+        @st.cache_resource(show_spinner=False)
+        def _get_shared_atlas_mirrored_db(
+            db_name: str,
+            real_osm: bool,
+            live_feeds: bool,
+        ) -> Any:
+            _ = db_name
+            return create_unified_mirrored_database(
+                settings,
+                live_reachable=True,
+                fault_profile=fault_profile,
+                use_real_osm=real_osm,
+                use_live_feeds=live_feeds,
+                kptcl_collector=kptcl_collector,
+                weather_collector=weather_collector,
+            )
+
+        with st.spinner("Connecting MongoDB Atlas Primary & hydrating In-Memory Hot Backup..."):
+            db = _get_shared_atlas_mirrored_db(settings.mongodb_db, use_real_osm, live_feeds_enabled)
+        if "_last_auto_tick_ts" not in st.session_state:
+            st.session_state["_last_auto_tick_ts"] = datetime.now(timezone.utc).timestamp()
     else:
         db_cache_key = f"_unified_ram_db_{fault_profile}_osm{int(use_real_osm)}_live{int(live_feeds_enabled)}"
-
-    if db_cache_key not in st.session_state:
-        spinner_txt = (
-            "Connecting MongoDB Atlas Primary & hydrating In-Memory Hot Backup..."
-            if live_reachable
-            else (
+        if db_cache_key not in st.session_state:
+            spinner_txt = (
                 "Initializing In-Memory Hot Backup & polling live KPTCL SLDC (60s) + Open-Meteo (15m)..."
                 if live_feeds_enabled
                 else "Initializing In-Memory Hot Backup digital twin..."
             )
-        )
-        with st.spinner(spinner_txt):
-            st.session_state[db_cache_key] = create_unified_mirrored_database(
-                settings,
-                live_reachable=live_reachable,
-                fault_profile=fault_profile,
-                use_real_osm=use_real_osm,
-                use_live_feeds=live_feeds_enabled,
-                kptcl_collector=kptcl_collector,
-                weather_collector=weather_collector,
-            )
-            st.session_state["_last_auto_tick_ts"] = datetime.now(timezone.utc).timestamp()
-
-    db = st.session_state[db_cache_key]
+            with st.spinner(spinner_txt):
+                st.session_state[db_cache_key] = create_unified_mirrored_database(
+                    settings,
+                    live_reachable=False,
+                    fault_profile=fault_profile,
+                    use_real_osm=use_real_osm,
+                    use_live_feeds=live_feeds_enabled,
+                    kptcl_collector=kptcl_collector,
+                    weather_collector=weather_collector,
+                )
+                st.session_state["_last_auto_tick_ts"] = datetime.now(timezone.utc).timestamp()
+        db = st.session_state[db_cache_key]
     now_mono = datetime.now(timezone.utc).timestamp()
     ms_sig = (
         db_cache_key,
